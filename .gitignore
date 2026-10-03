@@ -1,1 +1,33 @@
 **/__pycache__/
+.ipynb_checkpoints/
+
+# Secrets — portal link with token
+.team
+.env
+
+# Data and model checkpoints (live on /projects, not in git)
+*.h5
+*.hdf5
+*.nc
+*.cdf
+*.npy
+*.npz
+*.pkl
+*.pt
+*.ckpt
+data/
+checkpoints/
+
+# ...except the trained weights shipped inside the submission image
+!submission/weights/
+!submission/weights/**
+
+# Experiment tracking and SLURM logs
+wandb/
+*.log
+slurm-*.out
+slurm_logs/
+
+# Local container test output and submission zips
+submission/local_tests/out/
+*.zip

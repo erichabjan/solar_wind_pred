@@ -1,0 +1,53 @@
+# Runs the Benchlab local container test (submission/local_tests/test_local.sh)
+# on a GitHub-hosted runner, since Explorer has no Docker.
+#
+# Triggers: any push that changes submission/ or this file, or the
+# "Run workflow" button on the Actions tab.
+
+name: Local container test
+
+on:
+  push:
+    paths:
+      - "submission/**"
+      - ".github/workflows/local-test.yml"
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Fixed t0 from START_HERE.md, plus the current UTC hour, which
+        # exercises live data fetching the way a real cycle would.
+        t0: ["20261111T060000Z", "current-hour"]
+
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+        with:
+          lfs: true # pulls model weights if they are stored with Git LFS
+
+      - name: Build and run container (t0 = ${{ matrix.t0 }})
+        working-directory: submission/local_tests
+        env:
+          # Private-repo runners have 2 vCPU / 7 GB; the script's 4 CPU /
+          # 16 GB defaults would make docker run refuse to start.
+          CPU: "2"
+          MEM: "6g"
+        run: |
+          if [ "${{ matrix.t0 }}" = "current-hour" ]; then
+            bash test_local.sh "$(date -u +%Y%m%dT%H0000Z)"
+          else
+            bash test_local.sh "${{ matrix.t0 }}"
+          fi
+
+      - name: Save forecast
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forecast-${{ matrix.t0 }}
+          path: submission/local_tests/out/forecast.json
+          if-no-files-found: ignore
