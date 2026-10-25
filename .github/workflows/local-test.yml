@@ -15,7 +15,8 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned rather than ubuntu-latest so the host doesn't change mid-competition.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -26,7 +27,7 @@ jobs:
 
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true # pulls model weights if they are stored with Git LFS
 
@@ -46,7 +47,7 @@ jobs:
 
       - name: Save forecast
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: forecast-${{ matrix.t0 }}
           path: submission/local_tests/out/forecast.json
