@@ -1,714 +1,659 @@
-from typing import Dict, Iterator, Tuple, Optional
-import time
-import h5py
+"""
+Data loading and loss for the SolarWindMMP model (model/mmp_model.py).
+
+Reads the cache written by dataset/build_dataset.py and turns a forecast issue
+time t0 into every model input plus the 72-hour target:
+
+  ACE (inputs, every split): 1-min SWEPAM+MAG, 5-min EPAM+SIS and 1-h all four,
+      each cut into the four HISTORY_WINDOWS_DAYS on its own regular grid.
+  Solar (training only, 2010-2020): AIA 171/193/211 stacked per 6-min slot,
+      AIA 4500, HMI Bx/By/Bz stacked per 12-min slot, and EVE MEGS-A lines on a
+      1-min grid. Validation/test (2021+) have none, so they are ACE-only.
+  Target: hourly ACE SWEPAM bulk speed at t0+1h .. t0+72h (the scored product).
+
+Causality: an averaged ACE row stamped s covers [s, s + cadence), so it is used
+only if s + cadence <= t0. An image is used only if its time < t0. The target row
+stamped t0 + tau h is the competition's v(t0 + tau).
+
+Every observation carries
+  time_days    (t - t0) / 1 day, <= 0 for inputs
+  cycle_phase  position in its solar cycle, 0 at the cycle's start (SILSO
+               minimum) and 1 at its end; cycle 25's length is 11.03 yr
+               (Hathaway-type mean, 11.03 +/- 1.18 yr, doi:10.1029/2018SW002080)
+  observer     (Carrington longitude deg, Carrington latitude deg, Sun distance km)
+               of the spacecraft that took it: ACE for ACE rows and targets,
+               SDO (from the image header) for AIA/HMI, Earth for AIA 4500/EVE
+and image pixels also carry their Carrington unit vector (xyz, on-disk only),
+projected position in solar radii (xy) and an on-disk flag.
+
+Values are transformed (log10 for positive heavy-tailed quantities) and z-scored
+with the fixed constants in NORM. Invalid values are 0 with valid=False.
+
+Loss: competition_loss() is the competition's score (TIMSE_implementation.pdf)
+computed over a batch: per lead time, S = sqrt(RMSE * sqrt(TIMSE)), then the mean
+over the 72 leads. lead_time_scores() is the same metric for full validation runs.
+"""
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from functools import lru_cache
+import glob
+import os
+from typing import Dict, Iterator, Optional, Sequence, Tuple
+import warnings
+
 import numpy as np
 
 import jax
 import jax.numpy as jnp
-import optax
-from flax.training import train_state
 
-import os
-import pickle
-from flax import serialization
-
-import wandb
+CACHE_ROOT = "/scratch/habjan.e/solar_data/cache"
+HISTORY_WINDOWS_DAYS = ((-8., 0.), (-35., -19.), (-62., -46.), (-89., -73.))
+HORIZON_HOURS = 72
+DAY = 86400.0
+HOUR = 3600.0
 
 
-def preload_hdf5_to_memory(file_path: str) -> Dict[str, np.ndarray]:
+def _unix(s):
+    return float(np.datetime64(s, "s").astype(np.int64))
+
+
+# --- splits -------------------------------------------------------------------
+# Train: every t0 whose whole 72-h target ends before SDOML does (2020-12-31),
+# which covers ACE back to 2000-08 with images only from 2010-05.
+# Validation / test: the post-SDOML ACE archive cut in two equal halves. A t0 is
+# in a split only if its 72-h target lies entirely inside that split; inputs may
+# reach back into the previous split (they are observations, not targets).
+SPLIT_TRAIN_END = _unix("2021-01-01")
+ARCHIVE_END = _unix("2026-10-26")        # end of the downloaded ACE archive
+SPLIT_VAL_END = SPLIT_TRAIN_END + np.round((ARCHIVE_END - SPLIT_TRAIN_END) / 2 / DAY) * DAY  # 2023-11-28
+SPLITS = {"train": (-np.inf, SPLIT_TRAIN_END), "val": (SPLIT_TRAIN_END, SPLIT_VAL_END),
+          "test": (SPLIT_VAL_END, ARCHIVE_END)}
+EVAL_ISSUE_HOURS = 6                     # the competition issues a forecast every 6 h
+
+
+# --- solar cycle time -----------------------------------------------------------
+# Cycle start = SILSO smoothed-sunspot minimum month (sidc.be/SILSO/cyclesmm), taken
+# as the 1st of that month. Cycles 23/24 use their measured length; cycle 25 has
+# not ended, so it uses the 11.03-yr mean cycle length.
+CYCLE_STARTS = (("23", _unix("1996-08-01")), ("24", _unix("2008-12-01")), ("25", _unix("2019-12-01")))
+CYCLE_25_LENGTH_DAYS = 11.03 * 365.25
+
+
+def cycle_phase(t):
+    """POSIX seconds -> phase in the solar cycle containing t (0 = start, 1 = end)."""
+    t = np.asarray(t, float)
+    starts = np.array([s for _, s in CYCLE_STARTS])
+    ends = np.append(starts[1:], starts[-1] + CYCLE_25_LENGTH_DAYS * DAY)
+    k = np.clip(np.searchsorted(starts, t, side="right") - 1, 0, len(starts) - 1)
+    return ((t - starts[k]) / (ends[k] - starts[k])).astype(np.float32)
+
+
+# --- transforms and fixed normalisation -------------------------------------------
+_LOG10 = ("density", "temperature", "mag_bt", "epam_e", "epam_p", "sis_")
+
+
+def transform(name, x):
+    """Physical value -> the quantity that is z-scored. Non-physical values -> NaN.
+
+    log10 for positive, heavy-tailed quantities (densities, temperatures, |B|,
+    particle fluxes, EVE irradiance) and log10(x + 1) for AIA intensities (DN/s,
+    which can be 0); linear for speed, signed B components, EPAM anisotropy and HMI.
     """
-    Load a full dataset file into memory.
-
-    Fixed-shape data (images, cubes, member point cloud, targets) are stacked
-    into dense (n_samples, ...) arrays. The weak-lensing source point clouds
-    from the shape_dynamics files are RAGGED (variable N per sample) and are
-    returned as lists of arrays:
-      src_features [i]: (N_i, 7) float32  e1, e2, ix, iy, z_s, z_lens, cell_frac
-      src_cell_id  [i]: (N_i,)   int32    iy*S + ix, rows pre-sorted by this
-      src_cell_ptr     : (n_samples, S*S+1) int32 CSR pointers; sample i's
-                         cell c holds src_features[i][ptr[i,c]:ptr[i,c+1]]
-    with S = metadata["shape_grid_size"]. Old h5 files without source data
-    load fine; the src_* / z_lens / n_sources keys are simply absent.
-
-    The mock-Chandra maps are fixed-shape, so they stack densely:
-      xray_maps    : (n_samples, G, G, 4) float32, channels
-                     [mosaic_z, counts_z, xray_mask, density_mask]
-      xray_scalars : (n_samples, 3) float32, [z_lens, log10 t_exp_ks,
-                     log10 xray_mpc_per_pix]
-    mosaic and counts are already log10 z-scored by the dataset build.
-    density_mask is expmap > 0 -- whether the pixel was observed at all --
-    which is what separates the ~24% of the frame off the ACIS-I footprint
-    from a genuine non-detection; xray_mask cannot, since it folds expmap > 0
-    in already. Presence is keyed on xray_mask rather than xray_mosaic, so a
-    pre-standardization file (raw maps, no mask) is skipped rather than fed to
-    the model on the wrong scale.
-    """
-    print(f"\nPreloading {file_path} into memory...")
-    start = time.time()
-
-    with h5py.File(file_path, "r") as f:
-        sample_ids = sorted(f.keys())
-        n_samples = len(sample_ids)
-        first = f[sample_ids[0]]
-
-        images = np.zeros((n_samples, *first["images"].shape), dtype=np.float32)
-        cubes = np.zeros((n_samples, *first["density_cube"].shape), dtype=np.float32)
-        gal_features = np.zeros((n_samples, *first["gal_features"].shape), dtype=np.float32)
-        gal_targets = np.zeros((n_samples, *first["gal_targets"].shape), dtype=np.float32)
-        gal_pixel_coords = np.zeros((n_samples, *first["gal_pixel_coords"].shape), dtype=np.float32)
-        mask = np.zeros((n_samples, *first["mask"].shape), dtype=np.float32)
-        globals_target = np.zeros((n_samples, *first["globals_target"].shape), dtype=np.float32)
-
-        cluster_index = np.zeros((n_samples,), dtype=np.int32)
-        simulation = []
-
-        has_src = "src_features" in first
-        if has_src:
-            src_features = []
-            src_cell_id = []
-            src_cell_ptr = np.zeros((n_samples, *first["src_cell_ptr"].shape), dtype=np.int32)
-            z_lens = np.zeros((n_samples,), dtype=np.float32)
-            n_sources = np.zeros((n_samples,), dtype=np.int64)
-
-        # xray_mask exists only in standardized files, so it is the right test:
-        # it guarantees mosaic/counts are the log10 z-scores XrayEncoder expects.
-        has_xray = "xray_mask" in first
-        if has_xray:
-            G = int(first["xray_mosaic"].shape[0])
-            xray_maps = np.zeros((n_samples, G, G, 4), dtype=np.float32)
-            xray_scalars = np.zeros((n_samples, 3), dtype=np.float32)
-
-        for i, sid in enumerate(sample_ids):
-            g = f[sid]
-            images[i] = g["images"][:]
-            cubes[i] = g["density_cube"][:]
-            gal_features[i] = g["gal_features"][:]
-            gal_targets[i] = g["gal_targets"][:]
-            gal_pixel_coords[i] = g["gal_pixel_coords"][:]
-            mask[i] = g["mask"][:]
-            globals_target[i] = g["globals_target"][:]
-            cluster_index[i] = g.attrs["cluster_index"]
-            simulation.append(str(g.attrs["simulation"]))
-            if has_src:
-                src_features.append(g["src_features"][:])
-                src_cell_id.append(g["src_cell_id"][:])
-                src_cell_ptr[i] = g["src_cell_ptr"][:]
-                z_lens[i] = g.attrs["z_lens"]
-                n_sources[i] = g.attrs["n_sources"]
-            if has_xray:
-                xray_maps[i, ..., 0] = g["xray_mosaic"][:]
-                xray_maps[i, ..., 1] = g["xray_counts"][:]
-                xray_maps[i, ..., 2] = g["xray_mask"][:]
-                xray_maps[i, ..., 3] = g["xray_expmap"][:] > 0.0   # density_mask
-                # Raw, not rescaled: XrayEncoder does its own O(1) scaling, and
-                # it reconstructs the pixel scale as 10**scalars[:, 2].
-                xray_scalars[i] = (
-                    g.attrs["z_lens"],
-                    np.log10(g.attrs["xray_t_exp_ks"]),
-                    np.log10(g.attrs["xray_mpc_per_pix"]),
-                )
-
-        metadata = {k: f.attrs[k] for k in f.attrs.keys()}
-
-    elapsed = time.time() - start
-    size_b = (
-        images.nbytes
-        + cubes.nbytes
-        + gal_features.nbytes
-        + gal_targets.nbytes
-        + gal_pixel_coords.nbytes
-        + mask.nbytes
-        + globals_target.nbytes
-    )
-    if has_src:
-        size_b += (sum(a.nbytes for a in src_features)
-                   + sum(a.nbytes for a in src_cell_id)
-                   + src_cell_ptr.nbytes)
-    if has_xray:
-        size_b += xray_maps.nbytes + xray_scalars.nbytes
-    print(f"✓ Loaded {n_samples} samples in {elapsed:.2f}s ({size_b / 1e9:.2f} GB)")
-    if has_src:
-        print(f"  sources/sample: min={n_sources.min()}, "
-              f"median={int(np.median(n_sources))}, max={n_sources.max()}; "
-              f"shape grid {int(metadata['shape_grid_size'])}"
-              f"x{int(metadata['shape_grid_size'])}")
-    if has_xray:
-        det = xray_maps[..., 2].mean(axis=(1, 2))
-        obs = xray_maps[..., 3].mean(axis=(1, 2))
-        t_exp = 10.0 ** xray_scalars[:, 1]
-        print(f"  xray {G}x{G} ({xray_maps.nbytes / 1e9:.2f} GB): detected frac "
-              f"min={det.min():.3f}, median={np.median(det):.3f}, max={det.max():.3f}; "
-              f"observed frac median={np.median(obs):.3f}; "
-              f"t_exp {t_exp.min():.0f}-{t_exp.max():.0f} ks")
-
-    out = dict(
-        images=images,
-        cubes=cubes,
-        gal_features=gal_features,
-        gal_targets=gal_targets,
-        gal_pixel_coords=gal_pixel_coords,
-        mask=mask,
-        globals_target=globals_target,
-        cluster_index=cluster_index,
-        simulation=np.array(simulation),
-        metadata=metadata,
-    )
-    if has_src:
-        out.update(
-            src_features=src_features,
-            src_cell_id=src_cell_id,
-            src_cell_ptr=src_cell_ptr,
-            z_lens=z_lens,
-            n_sources=n_sources,
-        )
-    if has_xray:
-        out.update(xray_maps=xray_maps, xray_scalars=xray_scalars)
-    return out
-
-
-def make_src_batch(
-    data: Dict[str, np.ndarray],
-    bidx: np.ndarray,
-    n_src_pad: int,
-    grid_size: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Assemble the ragged source point clouds of one batch into fixed-shape
-    arrays for jit:
-      src_features (B, n_src_pad, 7) zero-padded
-      src_cell_id  (B, n_src_pad)    padded rows get the dummy cell S*S,
-                                     which SourceShapeEncoder drops
-      src_log_count(B, S, S, 1)      log1p(sources per cell), from cell_ptr
-    """
-    B = len(bidx)
-    S = grid_size
-    feats = np.zeros((B, n_src_pad, 7), dtype=np.float32)
-    cids = np.full((B, n_src_pad), S * S, dtype=np.int32)
-    logc = np.zeros((B, S, S, 1), dtype=np.float32)
-    for j, i in enumerate(bidx):
-        f = data["src_features"][i]
-        n = f.shape[0]
-        if n > n_src_pad:
-            raise ValueError(
-                f"sample {i} has {n} sources > n_src_pad={n_src_pad}; "
-                "recompute n_src_pad as the max over all splits"
-            )
-        feats[j, :n] = f
-        cids[j, :n] = data["src_cell_id"][i]
-        counts = np.diff(data["src_cell_ptr"][i]).reshape(S, S)
-        logc[j, ..., 0] = np.log1p(counts)
-    return feats, cids, logc
-
-
-def data_loader(
-    data: Dict[str, np.ndarray],
-    batch_size: int,
-    rng: np.random.Generator,
-    shuffle: bool = True,
-    n_src_pad: Optional[int] = None,
-    grid_size: Optional[int] = None,
-) -> Iterator[Tuple[jnp.ndarray, ...]]:
-    n = data["images"].shape[0]
-    idx = np.arange(n)
-    if shuffle:
-        rng.shuffle(idx)
-
-    # Padded source-cloud size / shape grid; pass shared values across splits
-    # so train and eval batches have identical shapes (single jit compile).
-    if n_src_pad is None:
-        n_src_pad = int(np.max(data["n_sources"]))
-    if grid_size is None:
-        grid_size = int(data["metadata"]["shape_grid_size"])
-
-    for i in range(0, n, batch_size):
-        bidx = idx[i:i + batch_size]
-        if len(bidx) == 0:
-            continue
-
-        images = data["images"][bidx]                    # (B,C,H,W)
-        images = np.transpose(images, (0, 2, 3, 1))     # (B,H,W,C)
-
-        cubes = data["cubes"][bidx]                      # (B,Z,Y,X)
-        cubes = cubes[..., None]                         # (B,Z,Y,X,1)
-
-        gal_features = data["gal_features"][bidx]        # (B,N,4)
-        gal_pixel_coords = data["gal_pixel_coords"][bidx]# (B,N,2)
-        mask = data["mask"][bidx]                        # (B,N)
-
-        src_features, src_cell_id, src_log_count = make_src_batch(
-            data, bidx, n_src_pad, grid_size)
-
-        # Already batch-ready, so no assembly helper is needed. A file without
-        # X-ray yields None, which jax treats as an empty pytree node: it
-        # passes through jit and reaches XrayEncoder's `is not None` guard,
-        # at the cost of one extra compile for that batch shape.
-        if "xray_maps" in data:
-            xray_maps = jnp.asarray(data["xray_maps"][bidx])       # (B,G,G,4)
-            xray_scalars = jnp.asarray(data["xray_scalars"][bidx])  # (B,3)
-        else:
-            xray_maps = None
-            xray_scalars = None
-
-        yield (
-            jnp.asarray(images),
-            jnp.asarray(cubes),
-            jnp.asarray(gal_features),
-            jnp.asarray(gal_pixel_coords),
-            jnp.asarray(mask),
-            jnp.asarray(src_features),
-            jnp.asarray(src_cell_id),
-            jnp.asarray(src_log_count),
-            xray_maps,
-            xray_scalars,
-        )
-
-
-def infinite_data_loader(data, batch_size, rng, shuffle=True,
-                         n_src_pad=None, grid_size=None):
-    while True:
-        yield from data_loader(data, batch_size=batch_size, rng=rng, shuffle=shuffle,
-                               n_src_pad=n_src_pad, grid_size=grid_size)
-
-
-def make_beta_schedule(T: int, beta_start: float = 1e-4, beta_end: float = 2e-2):
-    betas = jnp.linspace(beta_start, beta_end, T, dtype=jnp.float32)
-    alphas = 1.0 - betas
-    alpha_bars = jnp.cumprod(alphas, axis=0)
-    return betas, alphas, alpha_bars
-
-
-def q_sample(x0, t, noise, alpha_bars):
-    a_bar = alpha_bars[t]
-    while a_bar.ndim < x0.ndim:
-        a_bar = a_bar[..., None]
-    return jnp.sqrt(a_bar) * x0 + jnp.sqrt(1.0 - a_bar) * noise
-
-
-def create_train_state(model, rng_key, learning_rate, grad_clipping, example_batch):
-    (images_ex, cubes_ex, gal_features_ex, gal_pixel_coords_ex, mask_ex,
-     src_features_ex, src_cell_id_ex, src_log_count_ex,
-     xray_maps_ex, xray_scalars_ex) = example_batch
-    B = cubes_ex.shape[0]
-    t_ex = jnp.zeros((B,), dtype=jnp.int32)
-
-    params = model.init(
-        rng_key,
-        noisy_cube=cubes_ex,
-        timesteps=t_ex,
-        cond_images=images_ex,
-        gal_features=gal_features_ex,
-        gal_pixel_coords=gal_pixel_coords_ex,
-        gal_mask=mask_ex,
-        src_features=src_features_ex,
-        src_cell_id=src_cell_id_ex,
-        src_log_count=src_log_count_ex,
-        xray_maps=xray_maps_ex,
-        xray_scalars=xray_scalars_ex,
-    )["params"]
-
-    tx = optax.chain(
-        optax.clip_by_global_norm(grad_clipping),
-        optax.adam(learning_rate),
-    )
-    return train_state.TrainState.create(apply_fn=model.apply, params=params, tx=tx)
-
-
-def diffusion_loss(
-    params,
-    apply_fn,
-    images,
-    cubes,
-    gal_features,
-    gal_pixel_coords,
-    mask,
-    src_features,
-    src_cell_id,
-    src_log_count,
-    xray_maps,
-    xray_scalars,
-    timesteps,
-    noise,
-    alpha_bars,
-    floor_value=-5.0,
-    bg_weight=0.02,
-    fg_weight=1.0,
-):
-    noisy = q_sample(cubes, timesteps, noise, alpha_bars)
-    pred_noise = apply_fn(
-        {"params": params},
-        noisy_cube=noisy,
-        timesteps=timesteps,
-        cond_images=images,
-        gal_features=gal_features,
-        gal_pixel_coords=gal_pixel_coords,
-        gal_mask=mask,
-        src_features=src_features,
-        src_cell_id=src_cell_id,
-        src_log_count=src_log_count,
-        xray_maps=xray_maps,
-        xray_scalars=xray_scalars,
-    )
-    #weights = jnp.where(cubes <= floor_value + 1e-6, bg_weight, fg_weight)
-    #sqerr = (pred_noise - noise) ** 2
-    return jnp.mean((pred_noise - noise) ** 2)
-    #return jnp.sum(weights * sqerr) / jnp.sum(weights)
-
-
-@jax.jit
-def train_step(state, images, cubes, gal_features, gal_pixel_coords, mask,
-               src_features, src_cell_id, src_log_count,
-               xray_maps, xray_scalars,
-               rng_key, alpha_bars, num_timesteps):
-    rng_t, rng_n = jax.random.split(rng_key, 2)
-    B = cubes.shape[0]
-    t = jax.random.randint(rng_t, shape=(B,), minval=0, maxval=num_timesteps)
-    noise = jax.random.normal(rng_n, shape=cubes.shape)
-
-    def loss_fn(params):
-        return diffusion_loss(
-            params,
-            state.apply_fn,
-            images,
-            cubes,
-            gal_features,
-            gal_pixel_coords,
-            mask,
-            src_features,
-            src_cell_id,
-            src_log_count,
-            xray_maps,
-            xray_scalars,
-            t,
-            noise,
-            alpha_bars,
-        )
-
-    grads = jax.grad(loss_fn)(state.params)
-    new_state = state.apply_gradients(grads=grads)
-    loss = loss_fn(new_state.params)
-    return new_state, loss
-
-
-@jax.jit
-def eval_step(state, images, cubes, gal_features, gal_pixel_coords, mask,
-              src_features, src_cell_id, src_log_count,
-              xray_maps, xray_scalars,
-              rng_key, alpha_bars, num_timesteps):
-    rng_t, rng_n = jax.random.split(rng_key, 2)
-    B = cubes.shape[0]
-    t = jax.random.randint(rng_t, shape=(B,), minval=0, maxval=num_timesteps)
-    noise = jax.random.normal(rng_n, shape=cubes.shape)
-
-    return diffusion_loss(
-        state.params,
-        state.apply_fn,
-        images,
-        cubes,
-        gal_features,
-        gal_pixel_coords,
-        mask,
-        src_features,
-        src_cell_id,
-        src_log_count,
-        xray_maps,
-        xray_scalars,
-        t,
-        noise,
-        alpha_bars,
-    )
-
-
-def sample_ddpm(
-    model_apply,
-    params,
-    cond_images,
-    gal_features,
-    gal_pixel_coords,
-    mask,
-    src_features,
-    src_cell_id,
-    src_log_count,
-    sample_shape,
-    rng_key,
-    betas,
-    alphas,
-    alpha_bars,
-    xray_maps=None,
-    xray_scalars=None,
-):
-    """
-    cond_images:      (B,H,W,C)
-    gal_features:     (B,N,4)
-    gal_pixel_coords: (B,N,2)
-    mask:             (B,N)
-    src_features:     (B,Ns,7)
-    src_cell_id:      (B,Ns)
-    src_log_count:    (B,S,S,1)
-    sample_shape:     (B,Z,Y,X,1)
-    xray_maps:        (B,G,G,4) or None
-    xray_scalars:     (B,3) or None
-
-    Keyword-only at the end so existing positional callers keep working; pass
-    both if the checkpoint was trained with the X-ray branch.
-    """
-    x = jax.random.normal(rng_key, shape=sample_shape)
-
-    T = betas.shape[0]
-    for step in reversed(range(T)):
-        t = jnp.full((sample_shape[0],), step, dtype=jnp.int32)
-
-        pred_noise = model_apply(
-            {"params": params},
-            noisy_cube=x,
-            timesteps=t,
-            cond_images=cond_images,
-            gal_features=gal_features,
-            gal_pixel_coords=gal_pixel_coords,
-            gal_mask=mask,
-            src_features=src_features,
-            src_cell_id=src_cell_id,
-            src_log_count=src_log_count,
-            xray_maps=xray_maps,
-            xray_scalars=xray_scalars,
-        )
-
-        beta_t = betas[step]
-        alpha_t = alphas[step]
-        alpha_bar_t = alpha_bars[step]
-
-        coef1 = 1.0 / jnp.sqrt(alpha_t)
-        coef2 = beta_t / jnp.sqrt(1.0 - alpha_bar_t)
-
-        mean = coef1 * (x - coef2 * pred_noise)
-
-        if step > 0:
-            rng_key, subkey = jax.random.split(rng_key)
-            z = jax.random.normal(subkey, shape=x.shape)
-            sigma = jnp.sqrt(beta_t)
-            x = mean + sigma * z
-        else:
-            x = mean
-
+    x = np.asarray(x, np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if name.startswith("AIA_"):
+            return np.log10(np.maximum(x, 0) + 1)
+        if name.startswith("eve") or any(k in name for k in _LOG10):
+            return np.where(x > 0, np.log10(x), np.nan).astype(np.float32)
     return x
 
 
-def train_model(
-    train_data: Dict[str, np.ndarray],
-    test_data: Dict[str, np.ndarray],
-    model,
-    batch_size: int = 2,
-    num_train_steps: int = 100_000,
-    eval_every: int = 250,
-    log_every: int = 50,
-    num_eval_batches: Optional[int] = 50,
-    learning_rate=1e-4,
-    grad_clipping: float = 1.0,
-    num_diffusion_steps: int = 1000,
-    beta_start: float = 1e-4,
-    beta_end: float = 2e-2,
-    wandb_project: str = "conditional-3d-diffusion",
-    wandb_notes: str = "",
-    cfg_dict: Optional[dict] = None,
-    checkpoint_dir: str = "./runtime_checkpoints",
-    checkpoint_prefix: str = "cond_diffusion_runtime",
-    max_runtime_hours: float = 7.8,
-    runtime_buffer_minutes: float = 10.0,
-):
-    rng_key = jax.random.PRNGKey(42)
-    rng_key, init_key = jax.random.split(rng_key)
+# (mean, std) of transform(value) over the training period, 2 significant figures.
+# Generated by `python dataset/build_dataset.py stats`; do not edit by hand.
+NORM = {
+    'ace_1m/swepam_density': (0.37, 0.42),
+    'ace_1m/swepam_speed': (430.0, 100.0),
+    'ace_1m/swepam_temperature': (4.9, 0.36),
+    'ace_1m/mag_bx_gsm': (-0.51, 3.6),
+    'ace_1m/mag_by_gsm': (-0.062, 3.8),
+    'ace_1m/mag_bz_gsm': (0.018, 3.4),
+    'ace_1m/mag_bt': (0.69, 0.21),
+    'ace_5m/epam_e38_53': (2.8, 2.5),
+    'ace_5m/epam_e175_315': (1.3, 2.9),
+    'ace_5m/epam_p47_68': (3.2, 1.5),
+    'ace_5m/epam_p115_195': (1.6, 2.2),
+    'ace_5m/epam_p310_580': (0.66, 2.6),
+    'ace_5m/epam_p795_1193': (0.07, 2.7),
+    'ace_5m/epam_p1060_1900': (-0.48, 2.8),
+    'ace_5m/epam_anisotropy': (0.39, 0.32),
+    'ace_5m/sis_p_gt10mev': (0.26, 0.37),
+    'ace_5m/sis_p_gt30mev': (0.065, 0.28),
+    'ace_1h/swepam_density': (0.39, 0.4),
+    'ace_1h/swepam_speed': (430.0, 100.0),
+    'ace_1h/swepam_temperature': (4.9, 0.35),
+    'ace_1h/mag_bx_gsm': (-0.58, 3.4),
+    'ace_1h/mag_by_gsm': (-0.042, 3.5),
+    'ace_1h/mag_bz_gsm': (-0.0079, 3.0),
+    'ace_1h/mag_bt': (0.64, 0.23),
+    'ace_1h/epam_e38_53': (2.9, 1.9),
+    'ace_1h/epam_e175_315': (1.3, 2.6),
+    'ace_1h/epam_p47_68': (3.2, 1.6),
+    'ace_1h/epam_p115_195': (1.6, 2.5),
+    'ace_1h/epam_p310_580': (0.66, 2.8),
+    'ace_1h/epam_p795_1193': (0.068, 3.0),
+    'ace_1h/epam_p1060_1900': (-0.48, 3.0),
+    'ace_1h/epam_anisotropy': (0.21, 0.23),
+    'ace_1h/sis_p_gt10mev': (0.26, 0.39),
+    'ace_1h/sis_p_gt30mev': (0.056, 0.3),
+    'eve/C III': (-3.8, 0.032),
+    'eve/Fe IX': (-4.2, 0.041),
+    'eve/Fe VIII': (-5.5, 0.065),
+    'eve/Fe X': (-4.4, 0.056),
+    'eve/Fe XI': (-4.2, 0.069),
+    'eve/Fe XII': (-4.3, 0.096),
+    'eve/Fe XIII': (-4.4, 0.12),
+    'eve/Fe XIV': (-4.5, 0.17),
+    'eve/Fe XIX': (-6.0, 0.078),
+    'eve/Fe XV': (-4.2, 0.21),
+    'eve/Fe XVI': (-4.5, 0.24),
+    'eve/Fe XVIII': (-5.2, 0.11),
+    'eve/Fe XVI_2': (-4.6, 0.0091),
+    'eve/Fe XX': (-6.0, 0.11),
+    'eve/Fe XX_2': (-5.9, 0.1),
+    'eve/Fe XX_3': (-6.0, 0.095),
+    'eve/H I': (-4.9, 0.045),
+    'eve/H I_2': (-4.7, 0.046),
+    'eve/H I_3': (-4.0, 0.054),
+    'eve/He I': (-5.2, 0.054),
+    'eve/He II': (-4.4, 0.071),
+    'eve/He II_2': (-3.3, 0.04),
+    'eve/He I_2': (-4.2, 0.073),
+    'eve/Mg IX': (-4.4, 0.046),
+    'eve/Mg X': (-4.9, 0.14),
+    'eve/Mg X_2': (-4.9, 0.1),
+    'eve/Ne VII': (-4.8, 0.041),
+    'eve/Ne VIII': (-4.8, 0.053),
+    'eve/O II': (-5.6, 0.038),
+    'eve/O III': (-5.6, 0.022),
+    'eve/O III_2': (-5.3, 0.018),
+    'eve/O II_2': (-4.5, 0.03),
+    'eve/O IV': (-4.6, 0.023),
+    'eve/O IV_2': (-4.8, 0.03),
+    'eve/O V': (-4.3, 0.033),
+    'eve/O VI': (-4.2, 0.046),
+    'eve/S XIV': (-5.9, 0.22),
+    'eve/Si XII': (-4.8, 0.14),
+    'eve/Si XII_2': (-5.2, 0.17),
+    # AIA_171 / AIA_193 / AIA_211 / AIA_4500 / HMI_Bx / HMI_By / HMI_Bz: pending the image cache build
+}
+NORM_TARGET_KEY = "ace_1h/swepam_speed"
+HMI_MIN_DISK_FRACTION = 0.5       # an HMI 64-px pixel counts as on-disk if >= half its sub-pixels are
 
-    train_rng = np.random.default_rng(42)
-    test_rng = np.random.default_rng(123)
 
-    os.makedirs(checkpoint_dir, exist_ok=True)
+def zscore(key, x):
+    """key: 'ace_<cadence>/<column>', 'eve/<line>', or an image product such as 'AIA_193'."""
+    mean, std = NORM[key]
+    return (transform(key, x) - mean) / std
 
-    betas, alphas, alpha_bars = make_beta_schedule(
-        num_diffusion_steps, beta_start=beta_start, beta_end=beta_end
-    )
 
-    diffusion_cfg = dict(
-        betas=np.array(betas),
-        alphas=np.array(alphas),
-        alpha_bars=np.array(alpha_bars),
-        num_diffusion_steps=num_diffusion_steps,
-        beta_start=beta_start,
-        beta_end=beta_end,
-    )
+def _ensure_norm(keys):
+    missing = [k for k in keys if k not in NORM]
+    if missing:
+        warnings.warn(f"NORM has no entry for {len(missing)} inputs (e.g. {missing[:3]}); they are "
+                      "z-scored with (0, 1). Run `python dataset/build_dataset.py stats` and paste its output.")
+        for k in missing:
+            NORM[k] = (0.0, 1.0)
 
-    # Shared padded source-cloud size across train and eval so every batch has
-    # identical shapes (one jit compile of each step function).
-    n_src_pad = int(max(np.max(train_data["n_sources"]), np.max(test_data["n_sources"])))
-    grid_size = int(train_data["metadata"]["shape_grid_size"])
-    print(f"source clouds padded to n_src_pad={n_src_pad}, shape grid {grid_size}x{grid_size}")
 
-    train_stream = infinite_data_loader(train_data, batch_size, rng=train_rng, shuffle=True,
-                                        n_src_pad=n_src_pad, grid_size=grid_size)
-    example_batch = next(
-        data_loader(
-            train_data,
-            batch_size=min(batch_size, 2),
-            rng=train_rng,
-            shuffle=False,
-            n_src_pad=n_src_pad,
-            grid_size=grid_size,
-        )
-    )
+def speed_to_kms(z):
+    mean, std = NORM[NORM_TARGET_KEY]
+    return z * std + mean
 
-    state = create_train_state(model, init_key, learning_rate, grad_clipping, example_batch)
 
-    run = wandb.init(
-        entity="erichabjan-northeastern-university",
-        project=wandb_project,
-        config=dict(
-            learning_rate=str(learning_rate),
-            grad_clipping=float(grad_clipping),
-            batch_size=int(batch_size),
-            num_diffusion_steps=int(num_diffusion_steps),
-            beta_start=float(beta_start),
-            beta_end=float(beta_end),
-            notes=wandb_notes,
-            **({} if cfg_dict is None else cfg_dict),
-        ),
-    )
+# --- image geometry -------------------------------------------------------------
+OUT_PIX, FACTOR = 64, 8
+RSUN_KM = 696000.0
+ARCSEC = np.pi / 180 / 3600
 
-    def save_runtime_checkpoint(state, step, train_losses, test_losses, reason):
-        """
-        Saves:
-          1. full TrainState as flax bytes
-          2. metadata / losses / diffusion schedule as pickle
-        """
-        state_path = os.path.join(
-            checkpoint_dir,
-            f"{checkpoint_prefix}_state_step{step}.msgpack"
-        )
-        meta_path = os.path.join(
-            checkpoint_dir,
-            f"{checkpoint_prefix}_meta_step{step}.pkl"
-        )
 
-        with open(state_path, "wb") as f:
-            f.write(serialization.to_bytes(state))
+@lru_cache(maxsize=256)
+def _disk_fraction(crpix1, crpix2, r_sun_px):
+    """Fraction of each 64-px pixel's 8x8 sub-pixel centres inside the disk (matches the HMI build)."""
+    j = np.arange(512, dtype=np.float32)
+    inside = ((j[None, :] - (crpix1 - 1)) ** 2 + (j[:, None] - (crpix2 - 1)) ** 2) <= r_sun_px ** 2
+    return inside.reshape(OUT_PIX, FACTOR, OUT_PIX, FACTOR).mean(axis=(1, 3)).astype(np.float32)
 
-        meta = dict(
-            step=int(step),
-            train_losses=np.asarray(train_losses, dtype=np.float32),
-            test_losses=np.asarray(test_losses, dtype=np.float32),
-            diffusion_cfg=diffusion_cfg,
-            reason=str(reason),
-            wandb_run_id=None if run is None else run.id,
-        )
 
-        with open(meta_path, "wb") as f:
-            pickle.dump(meta, f)
+def pixel_geometry(crln, crlt, dsun_km, crpix1, crpix2, cdelt, r_sun_px):
+    """Per-frame header geometry -> per-pixel coordinates of the 64x64 image.
 
-        print(f"\nSaved runtime checkpoint:")
-        print(f"  state: {state_path}")
-        print(f"  meta : {meta_path}")
-        print(f"  reason: {reason}")
+    Inputs are (n,) arrays at 512-px resolution (crpix 1-based, cdelt arcsec/px,
+    CROTA2 = 0, array row index increasing northward as in the FITS files).
+    Each line of sight is intersected with the photosphere (Thompson 2006, A&A
+    449, 791, eqs. 15-16) and rotated into Carrington coordinates using the
+    observer's Carrington longitude and latitude.
 
-    def eval_loop():
-        total = 0.0
-        count = 0
-        it = data_loader(test_data, batch_size=batch_size, rng=test_rng, shuffle=True,
-                         n_src_pad=n_src_pad, grid_size=grid_size)
+    Returns xyz (n,64,64,3) Carrington unit vectors (0 off-disk), xy (n,64,64,2)
+    helioprojective position in units of the solar angular radius, on_surface
+    (n,64,64), disk_fraction (n,64,64).
+    """
+    crln, crlt, dsun_km, crpix1, crpix2, cdelt, r_sun_px = (
+        np.asarray(a, np.float64)[:, None, None] for a in (crln, crlt, dsun_km, crpix1, crpix2, cdelt, r_sun_px))
+    c = FACTOR * np.arange(OUT_PIX) + (FACTOR - 1) / 2 + 1       # 64-px centres, 512-px 1-based coords
+    tx = (c[None, None, :] - crpix1) * cdelt * ARCSEC           # (n,1,64) radians, +west
+    ty = (c[None, :, None] - crpix2) * cdelt * ARCSEC           # (n,64,1) radians, +north
+    tx, ty = np.broadcast_arrays(tx, ty)
+    cx, cy, sx, sy = np.cos(tx), np.cos(ty), np.sin(tx), np.sin(ty)
+    disc = (dsun_km * cy * cx) ** 2 - dsun_km ** 2 + RSUN_KM ** 2
+    on = disc >= 0
+    d = dsun_km * cy * cx - np.sqrt(np.maximum(disc, 0))
+    x, y, z = d * cy * sx, d * sy, dsun_km - d * cy * cx
+    b0, l0 = np.deg2rad(crlt), np.deg2rad(crln)
+    lat = np.arcsin(np.clip((y * np.cos(b0) + z * np.sin(b0)) / RSUN_KM, -1, 1))
+    lon = l0 + np.arctan2(x, z * np.cos(b0) - y * np.sin(b0))
+    xyz = np.stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)), -1)
+    xyz = np.where(on[..., None], xyz, 0.0).astype(np.float32)
+    rho_sun = np.arcsin(RSUN_KM / dsun_km)
+    xy = np.stack((tx / rho_sun, ty / rho_sun), -1).astype(np.float32)
+    frac = np.stack([_disk_fraction(round(float(a), 3), round(float(b), 3), round(float(r), 2))
+                     for a, b, r in zip(crpix1.ravel(), crpix2.ravel(), r_sun_px.ravel())])
+    return {"xyz": xyz, "xy": xy, "on_surface": on, "disk_fraction": frac}
 
-        if num_eval_batches is None:
-            for batch in it:
-                nonlocal_rng = jax.random.PRNGKey(1000 + count)
-                loss = eval_step(
-                    state, *batch,
-                    nonlocal_rng, alpha_bars, num_diffusion_steps
-                )
-                total += float(loss)
-                count += 1
-        else:
-            for k in range(num_eval_batches):
-                try:
-                    batch = next(it)
-                except StopIteration:
-                    break
-                nonlocal_rng = jax.random.PRNGKey(1000 + k)
-                loss = eval_step(
-                    state, *batch,
-                    nonlocal_rng, alpha_bars, num_diffusion_steps
-                )
-                total += float(loss)
-                count += 1
 
-        return total / max(count, 1)
+# --- archive ----------------------------------------------------------------------
 
-    train_losses = []
-    test_losses = []
+@dataclass(frozen=True)
+class ImageModality:
+    channels: Tuple[str, ...]        # cache products stacked as channels
+    slot_minutes: float              # channels within one slot form one frame
+    disk_only: bool                  # pixels off the photosphere are invalid (HMI)
 
-    start_time = time.time()
-    soft_limit_seconds = max_runtime_hours * 3600.0
-    buffer_seconds = runtime_buffer_minutes * 60.0
 
-    for step in range(1, num_train_steps + 1):
-        batch = next(train_stream)
-        rng_key, step_key = jax.random.split(rng_key)
+IMAGE_MODALITIES = {
+    "aia": ImageModality(("AIA_171", "AIA_193", "AIA_211"), 6.0, False),
+    "aia4500": ImageModality(("AIA_4500",), 60.0, False),
+    "hmi": ImageModality(("HMI_Bx", "HMI_By", "HMI_Bz"), 12.0, True),
+}
+SOLAR_MODALITIES = tuple(IMAGE_MODALITIES) + ("eve",)
+_GEOMETRY_KEYS = ("crln", "crlt", "dsun_km", "crpix1", "crpix2", "cdelt", "r_sun_px")
 
-        state, loss_train = train_step(
-            state,
-            *batch,
-            step_key,
-            alpha_bars,
-            num_diffusion_steps,
-        )
-        loss_train.block_until_ready()
-        loss_train = float(loss_train)
 
-        train_losses.append(loss_train)
-        run.log({"train_loss": loss_train, "step": step}, step=step)
+class ImageStore:
+    """Every cached frame of one product, in time order, as a list of per-year/month shards."""
 
-        if step % log_every == 0:
-            elapsed_hours = (time.time() - start_time) / 3600.0
-            print(f"Step {step} | train_loss: {loss_train:.6f} | elapsed: {elapsed_hours:.2f} hr")
+    def __init__(self, root, product, in_memory):
+        files = sorted(glob.glob(os.path.join(root, "images", product, "*_meta.npz")))
+        if not files:
+            raise FileNotFoundError(f"no cache for {product} under {root}/images; run dataset/build_dataset.py")
+        metas = [dict(np.load(f)) for f in files]
+        self.shards = [np.load(f.replace("_meta.npz", ".npy"), mmap_mode=None if in_memory else "r")
+                       for f in files]
+        shard = np.concatenate([np.full(len(m["t_unix"]), i) for i, m in enumerate(metas)])
+        local = np.concatenate([np.arange(len(m["t_unix"])) for m in metas])
+        meta = {k: np.concatenate([m[k] for m in metas]) for k in metas[0]}
+        keep = meta["ok"]
+        order = np.argsort(meta["t_unix"][keep], kind="stable")
+        sel = np.flatnonzero(keep)[order]
+        t = meta["t_unix"][sel]
+        first = np.concatenate(([True], np.diff(t) > 0))     # year shards can overlap at Dec 31
+        sel = sel[first]
+        self.t = meta["t_unix"][sel]
+        self.geometry = {k: meta[k][sel] for k in _GEOMETRY_KEYS}
+        self.shard, self.local = shard[sel], local[sel]
 
-        if step % eval_every == 0:
-            loss_val = eval_loop()
-            test_losses.append(loss_val)
-            print(f"Step {step} | val_loss: {loss_val:.6f}")
-            run.log({"val_loss": loss_val, "step": step}, step=step)
+    def read(self, idx):
+        """Frames at sorted-order indices idx -> (len(idx), 64, 64) float32."""
+        out = np.empty((len(idx), OUT_PIX, OUT_PIX), np.float32)
+        for s in np.unique(self.shard[idx]):
+            m = self.shard[idx] == s
+            out[m] = self.shards[s][self.local[idx][m]]
+        return out
 
-        # Check walltime after the step has fully completed
-        elapsed_seconds = time.time() - start_time
-        time_remaining = soft_limit_seconds - elapsed_seconds
 
-        if time_remaining <= buffer_seconds:
-            print(
-                f"\nApproaching runtime limit: "
-                f"elapsed={elapsed_seconds/3600.0:.2f} hr, "
-                f"remaining={time_remaining/60.0:.2f} min"
-            )
+class SlotIndex:
+    """Frames of a multi-channel modality: channels grouped by nearest cadence slot."""
 
-            # Optional: run one last validation before saving if you want
-            # and if this step was not already an eval step.
-            if step % eval_every != 0:
-                loss_val = eval_loop()
-                test_losses.append(loss_val)
-                print(f"Final pre-exit val_loss at step {step}: {loss_val:.6f}")
-                run.log({"val_loss": loss_val, "step": step}, step=step)
+    def __init__(self, stores: Sequence[ImageStore], slot_minutes):
+        slot = slot_minutes * 60
+        keys = [np.round(s.t / slot).astype(np.int64) for s in stores]
+        self.keys = np.unique(np.concatenate(keys))
+        self.channel_index = np.full((len(self.keys), len(stores)), -1, np.int64)
+        for c, k in enumerate(keys):
+            k, first = np.unique(k, return_index=True)
+            self.channel_index[np.searchsorted(self.keys, k), c] = first
+        # time and geometry of each slot come from its first available channel
+        ref = np.argmax(self.channel_index >= 0, axis=1)
+        self.t = np.empty(len(self.keys))
+        self.geometry = {k: np.empty(len(self.keys)) for k in _GEOMETRY_KEYS}
+        for c, s in enumerate(stores):
+            m = ref == c
+            i = self.channel_index[m, c]
+            self.t[m] = s.t[i]
+            for k in _GEOMETRY_KEYS:
+                self.geometry[k][m] = s.geometry[k][i]
 
-            save_runtime_checkpoint(
-                state=state,
-                step=step,
-                train_losses=train_losses,
-                test_losses=test_losses,
-                reason="approaching_walltime",
-            )
 
-            run.finish()
-            return state, np.asarray(train_losses), np.asarray(test_losses), diffusion_cfg
+class SolarWindArchive:
+    """All cached inputs and targets, held in CPU memory (or memory-mapped)."""
 
-    # Normal completion
-    save_runtime_checkpoint(
-        state=state,
-        step=num_train_steps,
-        train_losses=train_losses,
-        test_losses=test_losses,
-        reason="finished_training",
-    )
+    def __init__(self, root=CACHE_ROOT, in_memory_images=False, load_solar=True):
+        ace = np.load(os.path.join(root, "ace.npz"))
+        _ensure_norm([f"ace_{c}/{n}" for c in ("1m", "5m", "1h") for n in ace[f"names_{c}"]])
+        self.ace = {}
+        for cad in ("1m", "5m", "1h"):
+            names = [str(n) for n in ace[f"names_{cad}"]]
+            raw = ace[f"ace_{cad}"]
+            z = np.stack([zscore(f"ace_{cad}/{n}", raw[:, j]) for j, n in enumerate(names)], 1)
+            self.ace[cad] = {"start": float(ace[f"ace_{cad}_start"]), "cadence": float(ace[f"ace_{cad}_cadence"]),
+                             "z": z.astype(np.float32), "names": names}
+        self.speed_kms = ace["ace_1h"][:, self.ace["1h"]["names"].index("swepam_speed")].astype(np.float64)
+        self.h_start = self.ace["1h"]["start"]
+        self.pos_lon = ace["pos_crln_unwrapped"]
+        self.pos_lat = ace["pos_crlt"]
+        self.pos_r = ace["pos_r_km"]
+        self.solar = load_solar
+        if load_solar:
+            eve = np.load(os.path.join(root, "eve.npz"))
+            self.eve_names = [str(n) for n in eve["names"]]
+            _ensure_norm([f"eve/{n}" for n in self.eve_names]
+                         + [p for m in IMAGE_MODALITIES.values() for p in m.channels])
+            self.eve = {"start": float(eve["start_unix"]), "cadence": float(eve["cadence_s"]),
+                        "z": np.stack([zscore(f"eve/{n}", eve["values"][:, j])
+                                       for j, n in enumerate(self.eve_names)], 1).astype(np.float32),
+                        "observer": np.stack((eve["crln"], eve["crlt"], eve["dsun_km"]), 1).astype(np.float32)}
+            self.stores, self.slots = {}, {}
+            for name, mod in IMAGE_MODALITIES.items():
+                stores = [ImageStore(root, p, in_memory_images) for p in mod.channels]
+                self.stores[name] = stores
+                self.slots[name] = SlotIndex(stores, mod.slot_minutes)
 
-    run.finish()
-    return state, np.asarray(train_losses), np.asarray(test_losses), diffusion_cfg
+    # ACE position (hourly, Carrington) at arbitrary times
+    def ace_observer(self, t):
+        x = (np.asarray(t, float) - self.h_start) / HOUR
+        grid = np.arange(len(self.pos_lon))
+        lon = np.interp(x, grid, self.pos_lon, left=np.nan, right=np.nan) % 360.0
+        lat = np.interp(x, grid, self.pos_lat, left=np.nan, right=np.nan)
+        r = np.interp(x, grid, self.pos_r, left=np.nan, right=np.nan)
+        return np.stack((lon, lat, r), -1).astype(np.float32)
+
+    def hourly_speed(self, t):
+        k = np.round((np.asarray(t, float) - self.h_start) / HOUR).astype(np.int64)
+        ok = (k >= 0) & (k < len(self.speed_kms))
+        out = np.full(k.shape, np.nan)
+        out[ok] = self.speed_kms[k[ok]]
+        return out
+
+
+# --- per-sample assembly ------------------------------------------------------------
+
+@dataclass
+class LoaderConfig:
+    batch_size: int = 8
+    seed: int = 0
+    # frames per history window (most recent first) for each image modality;
+    # sampled at random without replacement in training, evenly spaced in evaluation
+    image_frames: Dict[str, Tuple[int, int, int, int]] = field(default_factory=lambda: {
+        "aia": (96, 48, 48, 48), "aia4500": (48, 24, 24, 24), "hmi": (96, 48, 48, 48)})
+    min_valid_targets: int = 1     # t0 needs at least this many valid target hours
+    workers: int = 8               # CPU threads assembling batches
+    prefetch: int = 4              # batches assembled ahead of the consumer
+
+
+def _grid_window(series, t0, lo, hi):
+    """Rows of a regular grid whose whole averaging interval lies in [t0+lo d, t0+hi d)."""
+    start, cad = series["start"], series["cadence"]
+    n = int(round((hi - lo) * DAY / cad))
+    first = int(np.ceil((t0 + lo * DAY - start) / cad - 1e-9))
+    idx = first + np.arange(n)
+    ok = (idx >= 0) & (idx < len(series["z"]))
+    z = np.zeros((n, series["z"].shape[1]), np.float32)
+    z[ok] = series["z"][idx[ok]]
+    valid = np.isfinite(z)
+    z[~valid] = 0.0
+    t = start + cad * idx
+    return z, valid, t
+
+
+def _age_minutes(valid, cadence):
+    """Minutes since each feature was last valid within the window; -1 if not yet seen in it."""
+    i = np.arange(len(valid))[:, None]
+    last = np.maximum.accumulate(np.where(valid, i, -1), axis=0)
+    return np.where(last >= 0, (i - last) * cadence / 60.0, -1.0).astype(np.float32)
+
+
+def ace_windows(archive, cad, t0):
+    series = archive.ace[cad]
+    out = []
+    for lo, hi in HISTORY_WINDOWS_DAYS:
+        z, valid, t = _grid_window(series, t0, lo, hi)
+        out.append({"values": z, "valid": valid, "age_minutes": _age_minutes(valid, series["cadence"]),
+                    "time_days": ((t - t0) / DAY).astype(np.float32), "cycle_phase": cycle_phase(t),
+                    "observer": archive.ace_observer(t)})
+    return out
+
+
+def eve_input(archive, t0):
+    """EVE lines over all four windows, concatenated along time (1-min rows)."""
+    parts = []
+    for w, (lo, hi) in enumerate(HISTORY_WINDOWS_DAYS):
+        z, valid, t = _grid_window(archive.eve, t0, lo, hi)
+        k = np.round((t - archive.eve["start"]) / archive.eve["cadence"]).astype(np.int64)
+        inside = (k >= 0) & (k < len(archive.eve["observer"]))
+        obs = np.zeros((len(t), 3), np.float32)
+        obs[inside] = archive.eve["observer"][k[inside]]
+        parts.append({"values": z, "valid": valid, "time_days": ((t - t0) / DAY).astype(np.float32),
+                      "cycle_phase": cycle_phase(t), "observer": obs,
+                      "window": np.full(len(t), w, np.int8)})
+    return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+
+
+def _choose_frames(t, t0, budgets, rng):
+    """Slot indices inside each history window, at most budgets[w] each, padded with -1."""
+    picks = []
+    for (lo, hi), n in zip(HISTORY_WINDOWS_DAYS, budgets):
+        a, b = np.searchsorted(t, [t0 + lo * DAY, min(t0 + hi * DAY, t0)], side="left")
+        cand = np.arange(a, b)
+        if len(cand) > n:
+            cand = (np.sort(rng.choice(cand, n, replace=False)) if rng is not None
+                    else cand[np.round(np.linspace(0, len(cand) - 1, n)).astype(int)])
+        picks.append(np.concatenate((cand, np.full(n - len(cand), -1))))
+    return np.concatenate(picks).astype(np.int64)
+
+
+def image_input(archive, name, t0, budgets, rng):
+    mod = IMAGE_MODALITIES[name]
+    slots, stores = archive.slots[name], archive.stores[name]
+    pick = _choose_frames(slots.t, t0, budgets, rng)
+    f, c = len(pick), len(mod.channels)
+    have = pick >= 0
+    p = pick[have]
+    images = np.zeros((f, OUT_PIX, OUT_PIX, c), np.float32)
+    pixel_valid = np.zeros((f, OUT_PIX, OUT_PIX, c), bool)
+    xyz = np.zeros((f, OUT_PIX, OUT_PIX, 3), np.float32)
+    xy = np.zeros((f, OUT_PIX, OUT_PIX, 2), np.float32)
+    on = np.zeros((f, OUT_PIX, OUT_PIX), bool)
+    observer = np.zeros((f, 3), np.float32)
+    t = np.full(f, t0)
+    if len(p):
+        geo = pixel_geometry(*(slots.geometry[k][p] for k in _GEOMETRY_KEYS))
+        xyz[have], xy[have], on[have] = geo["xyz"], geo["xy"], geo["on_surface"]
+        disk = geo["disk_fraction"] >= HMI_MIN_DISK_FRACTION
+        for ch, (product, store) in enumerate(zip(mod.channels, stores)):
+            src = slots.channel_index[p, ch]
+            got = src >= 0
+            rows = np.flatnonzero(have)[got]
+            if not len(rows):
+                continue
+            z = zscore(product, store.read(src[got]))
+            ok = np.isfinite(z)
+            if mod.disk_only:
+                ok &= disk[got]
+            images[rows, ..., ch] = np.where(ok, z, 0.0)
+            pixel_valid[rows, ..., ch] = ok
+        t[have] = slots.t[p]
+        observer[have] = np.stack((slots.geometry["crln"][p], slots.geometry["crlt"][p],
+                                   slots.geometry["dsun_km"][p]), 1)
+    window = np.repeat(np.arange(len(budgets), dtype=np.int8), budgets)
+    return {"images": images, "pixel_valid": pixel_valid, "xyz": xyz, "xy": xy, "on_surface": on,
+            "time_days": ((t - t0) / DAY).astype(np.float32), "cycle_phase": cycle_phase(t),
+            "observer": observer, "window": window, "frame_valid": have & pixel_valid.any(axis=(1, 2, 3))}
+
+
+def target(archive, t0):
+    t = t0 + HOUR * np.arange(1, HORIZON_HOURS + 1)
+    v = archive.hourly_speed(t)
+    valid = np.isfinite(v)
+    z = np.where(valid, zscore(NORM_TARGET_KEY, v), 0.0).astype(np.float32)
+    return {"speed_kms": np.where(valid, v, 0.0).astype(np.float32), "speed_z": z, "valid": valid,
+            "time_days": ((t - t0) / DAY).astype(np.float32), "cycle_phase": cycle_phase(t),
+            "observer": archive.ace_observer(t)}
+
+
+def last_speed(archive, t0):
+    """Most recent valid hourly speed whose averaging hour ended by t0 (no look-ahead)."""
+    k_end = int(np.floor((t0 - archive.h_start) / HOUR)) - 1
+    k = np.arange(max(k_end - 8 * 24, 0), k_end + 1)[::-1]
+    v = archive.speed_kms[k] if len(k) else np.array([])
+    v = v[np.isfinite(v)]
+    if len(v):
+        return np.float32(v[0]), True
+    return np.float32(speed_to_kms(0.0)), False     # climatological mean as a fallback
+
+
+def make_sample(archive, t0, cfg: LoaderConfig, rng: Optional[np.random.Generator], with_solar: bool):
+    """Every input and the target for one issue time. with_solar adds the image/EVE
+    inputs (empty, with valid=False, where t0's windows hold no SDO data)."""
+    sample = {"t0": np.float64(t0), "t0_cycle_phase": cycle_phase(t0),
+              "ace_1m": ace_windows(archive, "1m", t0), "ace_5m": ace_windows(archive, "5m", t0),
+              "ace_1h": ace_windows(archive, "1h", t0), "target": target(archive, t0)}
+    sample["last_speed_kms"], sample["last_speed_valid"] = last_speed(archive, t0)
+    if with_solar:
+        solar = {name: image_input(archive, name, t0, cfg.image_frames[name], rng) for name in IMAGE_MODALITIES}
+        solar["eve"] = eve_input(archive, t0)
+        sample["solar"] = solar
+        sample["solar_available"] = np.array([solar[n]["frame_valid"].any() for n in IMAGE_MODALITIES]
+                                             + [solar["eve"]["valid"].any()])
+    return sample
+
+
+def collate(samples):
+    """Stack a list of identically-shaped sample pytrees along a new batch axis."""
+    return jax.tree_util.tree_map(lambda *x: np.stack(x), *samples)
+
+
+# --- t0 selection and batching ------------------------------------------------------
+
+def issue_times(archive, split, cfg: LoaderConfig):
+    """Candidate t0 (POSIX s, on the hour) for a split: hourly for training, every 6 h for
+    val/test. The whole 72-h target lies in the split and has >= min_valid_targets valid
+    hours, and the most recent 8 days hold at least one valid hourly speed."""
+    lo, hi = SPLITS[split]
+    n = len(archive.speed_kms)
+    k0 = np.arange(n)
+    t = archive.h_start + HOUR * k0
+    valid = np.isfinite(archive.speed_kms).astype(np.int64)
+    c = np.concatenate(([0], np.cumsum(valid)))
+    fut = c[np.minimum(k0 + HORIZON_HOURS + 1, n)] - c[np.minimum(k0 + 1, n)]
+    past = c[k0] - c[np.maximum(k0 - 8 * 24, 0)]
+    ok = (t >= lo) & (t + HORIZON_HOURS * HOUR <= hi) & (k0 + HORIZON_HOURS < n)
+    ok &= (fut >= cfg.min_valid_targets) & (past > 0)
+    if split != "train":
+        ok &= (np.round(t / HOUR).astype(np.int64) % EVAL_ISSUE_HOURS) == 0
+    return t[ok]
+
+
+class Prefetcher:
+    """Assemble batches on CPU threads ahead of the consumer, yielded in order.
+
+    make(i) must be deterministic in i (all randomness seeded from i), so the
+    stream does not depend on thread timing.
+    """
+
+    def __init__(self, make, indices, workers, depth):
+        self.make, self.indices = make, iter(indices)
+        self.pool = ThreadPoolExecutor(workers)
+        self.depth = max(depth, 1)
+
+    def __iter__(self):
+        queue = deque()
+        for i in self.indices:
+            queue.append(self.pool.submit(self.make, i))
+            if len(queue) >= self.depth:
+                yield queue.popleft().result()
+        while queue:
+            yield queue.popleft().result()
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def train_batches(archive, cfg: LoaderConfig, start_batch=0) -> Iterator[dict]:
+    """Endless training batches; batch i draws its t0s and frame subsets from rng(seed, i)."""
+    times = issue_times(archive, "train", cfg)
+
+    def make(i):
+        rng = np.random.default_rng([cfg.seed, i])
+        return collate([make_sample(archive, t0, cfg, rng, archive.solar)
+                        for t0 in rng.choice(times, cfg.batch_size)])
+
+    from itertools import count
+    return iter(Prefetcher(make, count(start_batch), cfg.workers, cfg.prefetch))
+
+
+def eval_batches(archive, split, cfg: LoaderConfig, max_batches=None) -> Iterator[dict]:
+    """Every val/test issue time once, in time order, ACE-only (no solar inputs exist)."""
+    times = issue_times(archive, split, cfg)
+    starts = list(range(0, len(times), cfg.batch_size))[:max_batches]
+
+    def make(s):
+        chunk = times[s:s + cfg.batch_size]
+        return collate([make_sample(archive, t0, cfg, None, False) for t0 in chunk])
+
+    return iter(Prefetcher(make, starts, cfg.workers, cfg.prefetch))
+
+
+# --- competition metric / loss -------------------------------------------------------
+
+def lead_time_scores(pred_kms, obs_kms, valid, eps=1e-6):
+    """Competition score per lead time (TIMSE_implementation.pdf, sections 5-8).
+
+    pred_kms, obs_kms, valid: (N, 72). For each lead, over the N forecasts with a
+    valid observation: RMSE; 101 empirical quantiles of the observations (linear
+    interpolation, numpy's default); TIMSE = sum_k (q_{k+1} - q_k) M_k / (v_max - v_min)
+    with M_k the MSE over observations >= q_k; S = sqrt(RMSE * sqrt(TIMSE)).
+    Quantiles depend only on observations (no gradient flows through them).
+    Returns per-lead arrays (72,) and the number of valid pairs per lead.
+    """
+    obs = jax.lax.stop_gradient(jnp.asarray(obs_kms, jnp.float32)).T     # (72, N)
+    pred = jnp.asarray(pred_kms, jnp.float32).T
+    valid = jnp.asarray(valid, bool).T
+    n = valid.sum(-1)
+    e2 = jnp.where(valid, (obs - pred) ** 2, 0.0)
+    rmse = jnp.sqrt(e2.sum(-1) / jnp.maximum(n, 1) + eps)
+    s = jnp.sort(jnp.where(valid, obs, jnp.inf), axis=-1)
+    pos = jnp.arange(101) / 100.0 * jnp.maximum(n - 1, 0)[:, None]        # (72, 101)
+    lo = jnp.floor(pos).astype(jnp.int32)
+    hi = jnp.minimum(lo + 1, jnp.maximum(n - 1, 0)[:, None])
+    s_lo = jnp.take_along_axis(s, lo, -1)
+    s_hi = jnp.take_along_axis(s, hi, -1)
+    q = jax.lax.stop_gradient(jnp.where(n[:, None] > 0, s_lo + (pos - lo) * (s_hi - s_lo), 0.0))
+    above = valid[:, None, :] & (obs[:, None, :] >= q[..., None])          # (72, 101, N)
+    m = (above * e2[:, None, :]).sum(-1) / jnp.maximum(above.sum(-1), 1)
+    width = q[:, 1:] - q[:, :-1]
+    span = q[:, -1] - q[:, 0]
+    timse = jnp.where(span > 0, (width * m[:, :-1]).sum(-1) / jnp.where(span > 0, span, 1.0), rmse ** 2)
+    trmse = jnp.sqrt(timse + eps)
+    score = jnp.sqrt(rmse * trmse)
+    return {"score": score, "rmse": rmse, "trmse": trmse, "n": n,
+            "bias": jnp.where(valid, pred - obs, 0.0).sum(-1) / jnp.maximum(n, 1)}
+
+
+def competition_loss(pred_kms, obs_kms, valid):
+    """Mean over lead times with >= 1 valid pair of the per-lead score (km/s). Leads
+    are weighted equally, as in the competition, whatever their valid counts."""
+    per = lead_time_scores(pred_kms, obs_kms, valid)
+    has = per["n"] > 0
+    loss = jnp.sum(jnp.where(has, per["score"], 0.0)) / jnp.maximum(has.sum(), 1)
+    return loss, per

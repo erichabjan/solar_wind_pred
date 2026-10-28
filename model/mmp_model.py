@@ -1,746 +1,607 @@
-from dataclasses import dataclass
-from typing import Sequence, Callable, Optional
+"""Geometry-aware ACE-only solar-wind forecasting with MMP-style training.
 
+Dependencies: numpy, jax, flax. Run: python solar_wind_mmp.py --smoke-test
+CPU fallback: XLA_FLAGS='--xla_cpu_experimental_ynn_fusion_type=' python solar_wind_mmp.py --smoke-test
+Layout follows mmp_model.py: configuration, encoders, attention, fusion, head.
+This is a model architecture and loss, not a downloader or a training pipeline.
+MMP reference: https://arxiv.org/abs/2410.03010
+SDOML reference: https://arxiv.org/abs/1903.04538
+
+Input contract (all timestamps use observation time relative to issuance t0):
+  ace_1m / ace_5m: four dictionaries, one per HISTORY_WINDOWS_DAYS, containing
+    values, valid, age_minutes: (B,T,F); time_days: (B,T), always <= 0.
+    Values are transformed/standardized using TRAINING-ONLY statistics.
+    valid is per feature, after product/group status and fill-value checks.
+    age_minutes is time since that feature was last measured, not window index.
+    Pad with valid=False; supply at least one row even for empty windows.
+  context: (B,C), issuance-time/calendar/activity features available at inference.
+  last_speed_kms: (B,), last valid speed, or training-median fallback if absent.
+  connectivity: source_xyz (B,H,K,3), weight (B,H,K), emission_days (B,H,K).
+    Source coordinates are Carrington unit vectors; weights sum to one over K.
+    Compute only from information available at t0; NEVER future measured speed.
+  solar (training only): dictionaries 'hmi', 'aia', 'eve', or None at inference.
+    Images: patches (B,P,p,p,C), pixel_valid (same shape), xyz (B,P,3),
+      xy (B,P,2), time_days (B,P), on_surface (B,P), valid (B,P).
+      Each patch is one position at one historical time; P combines both axes.
+      xyz is the patch center in Carrington coordinates at observation time.
+      xy is projected position in solar-radius units; off-limb xyz is ignored.
+    EVE: values, valid (B,T,F), time_days (B,T).
+  solar_keep: (B,3), ordered HMI/AIA/EVE; False hides that modality from forecast.
+    Alignment targets still use valid solar observations, never masked features.
+
+All three solar encoders must be initialized using representative training
+inputs before applying the same parameters with solar=None. The demo does so.
+Image geometry, calibration, vector-basis rotation and ephemerides are upstream.
+Horizon H defaults to 4320; returned speed/quantiles have units km/s.
+"""
+from dataclasses import dataclass
+from typing import Mapping, Optional, Sequence
+import argparse
+
+import numpy as np
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
 
+Array = jax.Array
+HISTORY_WINDOWS_DAYS = ((-8., 0.), (-35., -19.), (-62., -46.), (-89., -73.))
+MODALITIES = ('hmi', 'aia', 'eve')
 
-def sinusoidal_time_embedding(timesteps: jnp.ndarray, dim: int) -> jnp.ndarray:
-    """
-    timesteps: (B,)
-    returns: (B, dim)
-    """
-    half = dim // 2
-    freqs = jnp.exp(-jnp.log(10000.0) * jnp.arange(0, half) / max(half - 1, 1))
-    args = timesteps[:, None].astype(jnp.float32) * freqs[None, :]
-    emb = jnp.concatenate([jnp.sin(args), jnp.cos(args)], axis=-1)
-    if dim % 2 == 1:
-        emb = jnp.pad(emb, ((0, 0), (0, 1)))
-    return emb
+
+@dataclass(frozen=True)
+class SolarWindConfig:
+    dim: int = 128
+    heads: int = 4
+    sphere_nodes: int = 192
+    ace_latents: int = 64
+    global_slots: int = 8
+    horizon_minutes: int = 4320
+    recent_patch_minutes: int = 30
+    older_patch_minutes: int = 240
+    ace_layers: int = 2
+    sphere_layers: int = 2
+    local_neighbors: int = 12
+    surface_radius_deg: float = 18.
+    readout_width_deg: float = 25.
+    rotation_period_days: float = 27.2753
+    alignment_weight: float = 0.1
+    all_solar_drop_probability: float = 0.6
+    individual_drop_probability: float = 0.25
+    speed_residual_scale: float = 100.
+    loss_speed_scale: float = 100.
+    # Tune mesh resolution, attention widths and temporal compression on validation.
+
+    def __post_init__(self):
+        if self.dim % self.heads or self.dim < 8:
+            raise ValueError('dim must be >= 8 and divisible by heads')
+        if min(self.sphere_nodes, self.ace_latents, self.global_slots,
+               self.horizon_minutes, self.recent_patch_minutes,
+               self.older_patch_minutes, self.local_neighbors) < 1:
+            raise ValueError('Node counts, lengths and pooling widths must be positive')
 
 
 class MLP(nn.Module):
-    feature_sizes: Sequence[int]
-    activation: Callable = nn.gelu
+    features: Sequence[int]
     activate_last: bool = False
 
     @nn.compact
     def __call__(self, x):
-        for i, feat in enumerate(self.feature_sizes):
-            x = nn.Dense(feat)(x)
-            if i < len(self.feature_sizes) - 1 or self.activate_last:
-                x = self.activation(x)
+        for i, width in enumerate(self.features):
+            x = nn.Dense(width)(x)
+            if i + 1 < len(self.features) or self.activate_last:
+                x = nn.gelu(x)
         return x
 
 
-class ResBlock3D(nn.Module):
-    out_ch: int
-    time_dim: int
-    activation: Callable = nn.gelu
+def sphere_grid(n: int) -> Array:
+    """Approximately equal-area Fibonacci nodes, shape (N,3)."""
+    i = jnp.arange(n, dtype=jnp.float32)
+    z = 1. - 2. * (i + .5) / n
+    phi = i * (jnp.pi * (3. - jnp.sqrt(5.)))
+    r = jnp.sqrt(jnp.maximum(1. - z * z, 0.))
+    return jnp.stack((r * jnp.cos(phi), r * jnp.sin(phi), z), -1)
+
+
+def time_features(days: Array, rotation_days: float = 27.2753) -> Array:
+    periods = jnp.array([1. / 24., 1., rotation_days, 365.25, 11. * 365.25])
+    phase = 2. * jnp.pi * days[..., None] / periods
+    # The 11-year term is a weak feature, not a fixed physical cycle or ephemeris.
+    return jnp.concatenate((days[..., None] / 89., jnp.sin(phase), jnp.cos(phase)), -1)
+
+
+def normalize_xyz(x):
+    return x / jnp.maximum(jnp.linalg.norm(x, axis=-1, keepdims=True), 1e-6)
+
+
+def masked_mean(x, mask, axis):
+    mask = mask.astype(x.dtype)
+    return jnp.sum(jnp.where(mask, x, 0.), axis=axis) / jnp.maximum(
+        jnp.sum(mask, axis=axis), 1.)
+
+
+class CrossAttention(nn.Module):
+    """Attention with finite zero updates when a query has no valid keys."""
+    dim: int
+    heads: int
 
     @nn.compact
-    def __call__(self, x, time_emb, cond_xyz):
-        """
-        x:        (B, Z, Y, X, C_in)
-        time_emb: (B, time_dim)
-        cond_xyz: (B, Z, Y, X, C_cond)
-        """
-        in_ch = x.shape[-1]
-        residual = x
-
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3, 3), padding="SAME")(x)
-        h = nn.GroupNorm(num_groups=min(8, self.out_ch))(h)
-
-        # Global time conditioning
-        t_cond = nn.Dense(2 * self.out_ch)(time_emb)
-        t_scale, t_shift = jnp.split(t_cond, 2, axis=-1)
-        t_scale = t_scale[:, None, None, None, :]
-        t_shift = t_shift[:, None, None, None, :]
-
-        # Spatial 3D conditioning
-        c_cond = nn.Conv(2 * self.out_ch, kernel_size=(3, 3, 3), padding="SAME")(cond_xyz)
-        c_scale, c_shift = jnp.split(c_cond, 2, axis=-1)
-
-        h = h * (1.0 + t_scale + c_scale) + (t_shift + c_shift)
-        h = self.activation(h)
-
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3, 3), padding="SAME")(h)
-        h = nn.GroupNorm(num_groups=min(8, self.out_ch))(h)
-        h = self.activation(h)
-
-        if in_ch != self.out_ch:
-            residual = nn.Conv(self.out_ch, kernel_size=(1, 1, 1), padding="SAME")(residual)
-
-        return h + residual
+    def __call__(self, queries, memory, mask=None, bias=None):
+        b, qn, _ = queries.shape
+        kn = memory.shape[1]
+        hd = self.dim // self.heads
+        q = nn.Dense(self.dim, use_bias=False, name='q')(nn.LayerNorm()(queries))
+        k = nn.Dense(self.dim, use_bias=False, name='k')(nn.LayerNorm()(memory))
+        v = nn.Dense(self.dim, use_bias=False, name='v')(memory)
+        q = q.reshape(b, qn, self.heads, hd)
+        k = k.reshape(b, kn, self.heads, hd)
+        v = v.reshape(b, kn, self.heads, hd)
+        logits = jnp.einsum('bqhd,bkhd->bhqk', q, k) / jnp.sqrt(float(hd))
+        if bias is not None:
+            logits = logits + bias[:, None]
+        if mask is None:
+            mask = jnp.ones((b, qn, kn), dtype=bool)
+        mask = jnp.broadcast_to(mask[:, None], logits.shape)
+        weights = jax.nn.softmax(jnp.where(mask, logits, -1e30), axis=-1)
+        weights = jnp.where(mask, weights, 0.)
+        weights /= jnp.maximum(weights.sum(-1, keepdims=True), 1e-9)
+        out = jnp.einsum('bhqk,bkhd->bqhd', weights, v).reshape(b, qn, self.dim)
+        return nn.Dense(self.dim, use_bias=False, name='out')(out)
 
 
-class Downsample3D(nn.Module):
-    out_ch: int
+class AttentionBlock(nn.Module):
+    dim: int
+    heads: int
 
     @nn.compact
-    def __call__(self, x):
-        return nn.Conv(
-            self.out_ch,
-            kernel_size=(3, 3, 3),
-            strides=(2, 2, 2),
-            padding="SAME",
-        )(x)
+    def __call__(self, queries, memory, mask=None, bias=None):
+        h = queries + CrossAttention(self.dim, self.heads)(queries, memory, mask, bias)
+        h = h + MLP((2 * self.dim, self.dim))(nn.LayerNorm()(h))
+        return nn.LayerNorm()(h)
 
 
-class Upsample3D(nn.Module):
-    out_ch: int
+class ACECadenceEncoder(nn.Module):
+    cfg: SolarWindConfig
+    cadence_minutes: int
 
     @nn.compact
-    def __call__(self, x):
-        B, Z, Y, X, C = x.shape
-        x = jax.image.resize(
-            x,
-            shape=(B, Z * 2, Y * 2, X * 2, C),
-            method="nearest",
-        )
-        x = nn.Conv(self.out_ch, kernel_size=(3, 3, 3), padding="SAME")(x)
-        return x
+    def __call__(self, windows):
+        if len(windows) != 4:
+            raise ValueError('Supply exactly four separately padded history windows')
+        embed = MLP((self.cfg.dim, self.cfg.dim), name='joint_feature_mlp')
+        local = nn.Conv(self.cfg.dim, (5,), padding='SAME', name='local_temporal_conv')
+        positions = MLP((self.cfg.dim,), name='time_embedding')
+        window_embed = self.param('window_embedding', nn.initializers.normal(.02),
+                                  (4, self.cfg.dim))
+        tokens, validity, times = [], [], []
+        for w, data in enumerate(windows):
+            x = data['values']
+            valid = data['valid'].astype(bool) & jnp.isfinite(x)
+            row_valid = valid.any(-1) & jnp.isfinite(data['time_days'])
+            row_valid &= data['time_days'] <= 0
+            lo, hi = HISTORY_WINDOWS_DAYS[w]
+            row_valid &= (data['time_days'] >= lo) & (data['time_days'] <= hi)
+            ages = jnp.nan_to_num(data['age_minutes'], nan=1e6, posinf=1e6)
+            features = jnp.concatenate((jnp.where(valid, x, 0.), valid.astype(x.dtype),
+                                       jnp.log1p(jnp.maximum(ages, 0.)) / 12.), -1)
+            h = embed(features)
+            h = jnp.where(row_valid[..., None], h, 0.)
+            h = h + nn.gelu(local(h))
+            t = jnp.nan_to_num(data['time_days'])
+            h += positions(time_features(t, self.cfg.rotation_period_days))
+            h += window_embed[w]
+            width = (self.cfg.recent_patch_minutes if w == 0
+                     else self.cfg.older_patch_minutes)
+            p = max(1, width // self.cadence_minutes)
+            b, length, d = h.shape
+            pad = (-length) % p
+            h = jnp.pad(h, ((0, 0), (0, pad), (0, 0))).reshape(b, -1, p, d)
+            m = jnp.pad(row_valid, ((0, 0), (0, pad))).reshape(b, -1, p)
+            tt = jnp.pad(t, ((0, 0), (0, pad))).reshape(b, -1, p)
+            tokens.append(masked_mean(h, m[..., None], axis=2))
+            validity.append(m.any(-1))
+            times.append(masked_mean(tt, m, axis=2))
+        return jnp.concatenate(tokens, 1), jnp.concatenate(validity, 1), jnp.concatenate(times, 1)
 
 
-class Conditioning2DEncoder(nn.Module):
-    channels: Sequence[int] = (32, 64, 128)
-    activation: Callable = nn.gelu
-
-    @nn.compact
-    def __call__(self, images):
-        """
-        images: (B, H, W, C)
-        returns multiscale 2D features
-        """
-        feats = []
-
-        x = nn.Conv(self.channels[0], kernel_size=(3, 3), padding="SAME")(images)
-        x = self.activation(x)
-        feats.append(x)
-
-        for ch in self.channels[1:]:
-            x = nn.avg_pool(x, window_shape=(2, 2), strides=(2, 2), padding="SAME")
-            x = nn.Conv(ch, kernel_size=(3, 3), padding="SAME")(x)
-            x = self.activation(x)
-            feats.append(x)
-
-        return feats
-
-
-def make_3d_coord_grid(zdim: int, ydim: int, xdim: int) -> jnp.ndarray:
-    """
-    Returns (Z, Y, X, 3) with coordinates in [-1, 1].
-    """
-    z = jnp.linspace(-1.0, 1.0, zdim, dtype=jnp.float32)
-    y = jnp.linspace(-1.0, 1.0, ydim, dtype=jnp.float32)
-    x = jnp.linspace(-1.0, 1.0, xdim, dtype=jnp.float32)
-    zz, yy, xx = jnp.meshgrid(z, y, x, indexing="ij")
-    return jnp.stack([xx, yy, zz], axis=-1)
-
-
-def make_1d_z_coords(zdim: int) -> jnp.ndarray:
-    return jnp.linspace(-1.0, 1.0, zdim, dtype=jnp.float32)
-
-
-class Lift2DTo3D(nn.Module):
-    out_ch: int
-    activation: Callable = nn.gelu
+class ACEHistoryEncoder(nn.Module):
+    cfg: SolarWindConfig
 
     @nn.compact
-    def __call__(self, feat2d: jnp.ndarray, zdim: int) -> jnp.ndarray:
-        """
-        feat2d:  (B, Y, X, C)
-        returns: (B, Z, Y, X, out_ch)
-        """
-        B, Y, X, C = feat2d.shape
+    def __call__(self, ace_1m, ace_5m, context):
+        a, am, at = ACECadenceEncoder(self.cfg, 1, name='one_minute')(ace_1m)
+        b, bm, bt = ACECadenceEncoder(self.cfg, 5, name='five_minute')(ace_5m)
+        cadence = self.param('cadence_embedding', nn.initializers.normal(.02),
+                             (2, self.cfg.dim))
+        memory = jnp.concatenate((a + cadence[0], b + cadence[1]), 1)
+        valid = jnp.concatenate((am, bm), 1)
+        time = jnp.concatenate((at, bt), 1)
+        seed = self.param('latent_queries', nn.initializers.normal(.02),
+                          (self.cfg.ace_latents, self.cfg.dim))
+        ctx = MLP((self.cfg.dim, self.cfg.dim))(context)
+        queries = jnp.broadcast_to(seed[None], (context.shape[0], *seed.shape)) + ctx[:, None]
+        h = AttentionBlock(self.cfg.dim, self.cfg.heads)(queries, memory, valid[:, None, :])
+        for i in range(self.cfg.ace_layers):
+            h = AttentionBlock(self.cfg.dim, self.cfg.heads, name=f'fusion_{i}')(h, h)
+        return h, memory, valid, time
 
-        tiled = jnp.repeat(feat2d[:, None, :, :, :], repeats=zdim, axis=1)  # (B,Z,Y,X,C)
 
-        zcoords = make_1d_z_coords(zdim)[:, None]  # (Z,1)
-        zemb = MLP([self.out_ch, self.out_ch], activate_last=True)(zcoords)  # (Z,out_ch)
-        zemb = zemb[None, :, None, None, :]  # (1,Z,1,1,out_ch)
-        zemb = jnp.broadcast_to(zemb, (B, zdim, Y, X, self.out_ch))
+class PatchCNN(nn.Module):
+    """Small shared CNN over packed valid patches; no full-image zero background."""
+    dim: int
 
-        h = jnp.concatenate([tiled, zemb], axis=-1)
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3, 3), padding="SAME")(h)
-        h = self.activation(h)
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3, 3), padding="SAME")(h)
-        h = self.activation(h)
+    @nn.compact
+    def __call__(self, data):
+        x = data['patches']
+        m = data['pixel_valid'].astype(bool) & jnp.isfinite(x)
+        b, n, p, q, c = x.shape
+        x = jnp.concatenate((jnp.where(m, x, 0.), m.astype(x.dtype)), -1)
+        h = x.reshape(b * n, p, q, 2 * c)
+        pixel = m.any(-1).reshape(b * n, p, q, 1)
+        for i, width in enumerate((self.dim // 2, self.dim)):
+            h = nn.gelu(nn.Conv(width, (3, 3), padding='SAME', name=f'conv_{i}')(h))
+            h = jnp.where(pixel, h, 0.)
+        pooled = masked_mean(h, pixel, axis=(1, 2)).reshape(b, n, self.dim)
+        fraction = m.mean(axis=(2, 3, 4))[..., None]
+        geom = jnp.concatenate((jnp.nan_to_num(data['xyz']), jnp.nan_to_num(data['xy']),
+                               data['on_surface'][..., None].astype(x.dtype), fraction,
+                               time_features(jnp.nan_to_num(data['time_days']))), -1)
+        h = pooled + MLP((self.dim, self.dim))(geom)
+        valid = data['valid'].astype(bool) & m.any(axis=(2, 3, 4))
+        valid &= jnp.isfinite(data['time_days']) & (data['time_days'] <= 0.)
+        return h, valid
+
+
+class SolarTeacher(nn.Module):
+    """Encode observed solar data into common sphere slots and global slots."""
+    cfg: SolarWindConfig
+    kind: str
+
+    @nn.compact
+    def __call__(self, data, nodes):
+        # Subsample solar frames or chunk teacher encoding if patch history exceeds device memory.
+        d, g = self.cfg.dim, self.cfg.global_slots
+        b = data['time_days'].shape[0]
+        if self.kind == 'eve':
+            valid = data['valid'].astype(bool) & jnp.isfinite(data['values'])
+            x = jnp.concatenate((jnp.where(valid, data['values'], 0.), valid.astype(jnp.float32),
+                                 time_features(jnp.nan_to_num(data['time_days']))), -1)
+            tok = MLP((d, d))(x)
+            tm = valid.any(-1) & jnp.isfinite(data['time_days']) & (data['time_days'] <= 0.)
+            query = self.param('global_queries', nn.initializers.normal(.02), (g, d))
+            query = jnp.broadcast_to(query[None], (b, g, d))
+            mask = jnp.broadcast_to(tm[:, None], (b, g, tm.shape[1]))
+        else:
+            tok, tm = PatchCNN(d)(data)
+            query = MLP((d, d), name='position_query')(nodes)
+            query = jnp.broadcast_to(query[None], (b, nodes.shape[0], d))
+            dot = jnp.einsum('nd,bpd->bnp', nodes, normalize_xyz(jnp.nan_to_num(data['xyz'])))
+            near = dot >= jnp.cos(jnp.deg2rad(self.cfg.surface_radius_deg))
+            mask = near & tm[:, None] & data['on_surface'][:, None].astype(bool)
+            if self.kind == 'aia':
+                glob = self.param('off_limb_queries', nn.initializers.normal(.02), (g, d))
+                query = jnp.concatenate((query, jnp.broadcast_to(glob[None], (b, g, d))), 1)
+                off = tm & ~data['on_surface'].astype(bool)
+                mask = jnp.concatenate((mask, jnp.broadcast_to(off[:, None], (b, g, off.shape[1]))), 1)
+                # Replace the binary surface/off-limb split with ray geometry if available.
+        out = AttentionBlock(d, self.cfg.heads)(query, tok, mask)
+        support = mask.any(-1)
+        mean_time = masked_mean(jnp.nan_to_num(data['time_days'])[:, None, :], mask, axis=-1)
+        return out, support, mean_time
+
+
+class MissingModalityProjection(nn.Module):
+    cfg: SolarWindConfig
+    kind: str
+
+    @nn.compact
+    def __call__(self, ace, context, nodes):
+        d, g = self.cfg.dim, self.cfg.global_slots
+        b = ace.shape[0]
+        if self.kind == 'eve':
+            query = self.param('global_queries', nn.initializers.normal(.02), (g, d))
+        else:
+            query = MLP((d, d))(nodes)
+            if self.kind == 'aia':
+                global_query = self.param('off_limb_queries', nn.initializers.normal(.02), (g, d))
+                query = jnp.concatenate((query, global_query), 0)
+        query = jnp.broadcast_to(query[None], (b, *query.shape))
+        query += MLP((d, d), name='context')(context)[:, None]
+        return AttentionBlock(d, self.cfg.heads)(query, ace)
+
+
+def sample_solar_keep(key, batch_size: int, cfg: SolarWindConfig):
+    """Always pass all-False at validation/test, regardless of solar availability."""
+    key_all, key_individual = jax.random.split(key)
+    all_drop = jax.random.bernoulli(key_all, cfg.all_solar_drop_probability, (batch_size, 1))
+    keep = ~jax.random.bernoulli(key_individual, cfg.individual_drop_probability, (batch_size, 3))
+    return keep & ~all_drop
+
+
+class SphericalFusion(nn.Module):
+    cfg: SolarWindConfig
+
+    @nn.compact
+    def __call__(self, hmi, aia, global_tokens, flags, ace, context, nodes):
+        n, d = self.cfg.sphere_nodes, self.cfg.dim
+        h = MLP((2 * d, d))(jnp.concatenate((hmi, aia[:, :n], flags), -1))
+        h += MLP((d,), name='position')(nodes)[None]
+        h += MLP((d,), name='context')(context)[:, None]
+        external = jnp.concatenate((global_tokens, ace), 1)
+        h = AttentionBlock(d, self.cfg.heads)(h, external)
+        dot = jnp.clip(nodes @ nodes.T, -1., 1.)
+        k = min(self.cfg.local_neighbors, n)
+        threshold = jnp.sort(dot, axis=-1)[:, -k]
+        neighbors = dot >= threshold[:, None]
+        bias = jnp.broadcast_to((dot - 1.)[None] * 8., (h.shape[0], n, n))
+        mask = jnp.broadcast_to(neighbors[None], (h.shape[0], n, n))
+        for i in range(self.cfg.sphere_layers):
+            h = AttentionBlock(d, self.cfg.heads, name=f'sphere_graph_{i}')(h, h, mask, bias)
         return h
 
 
-def sample_2d_features_at_pixels(
-    feat2d: jnp.ndarray,
-    pixel_coords: jnp.ndarray,
-    coord_image_size: int,
-) -> jnp.ndarray:
+class ForecastDecoder(nn.Module):
+    cfg: SolarWindConfig
+
+    @nn.compact
+    def __call__(self, sphere, globals_, ace, history, history_valid, history_time,
+                 context, last_speed_kms, connectivity, nodes):
+        b, d, h = ace.shape[0], self.cfg.dim, self.cfg.horizon_minutes
+        lead = jnp.arange(1, h + 1, dtype=jnp.float32) / 1440.
+        source = normalize_xyz(connectivity['source_xyz'])
+        weights = jnp.maximum(connectivity['weight'], 0.)
+        weights = weights / jnp.maximum(weights.sum(-1, keepdims=True), 1e-9)
+        emission = connectivity['emission_days']
+        if source.shape[:2] != (b, h) or source.shape[-1] != 3:
+            raise ValueError('Connectivity must match batch size and forecast horizon')
+        geometry = jnp.concatenate(((source * weights[..., None]).sum(2),
+                                    (weights * emission).sum(-1, keepdims=True)), -1)
+        query = MLP((d, d), name='lead')(time_features(lead))[None]
+        query = query + MLP((d, d), name='geometry')(geometry)
+        query += MLP((d,), name='context')(context)[:, None]
+        dot = jnp.einsum('bhkd,nd->bhkn', source, nodes)
+        width = jnp.deg2rad(self.cfg.readout_width_deg)
+        log_w = jnp.where(weights > 0, jnp.log(jnp.maximum(weights, 1e-30)), -1e30)
+        spatial_bias = jax.scipy.special.logsumexp(log_w[..., None] + (dot - 1.) / width**2, axis=2)
+        spatial = AttentionBlock(d, self.cfg.heads, name='solar_readout')(query, sphere, bias=spatial_bias)
+        global_read = AttentionBlock(d, self.cfg.heads, name='global_readout')(
+            query, jnp.concatenate((globals_, ace), 1))
+        # Recurrence bias selects past ACE arrivals; source-time uncertainty stays soft.
+        delays = jnp.array([0., 1., 2., 3.]) * self.cfg.rotation_period_days
+        expected = lead[:, None] - delays[None]
+        delta = history_time[:, None, None, :] - expected[None, :, :, None]
+        recurrence_bias = jax.scipy.special.logsumexp(-.5 * (delta / 4.)**2, axis=2)
+        recent_bias = history_time[:, None, :] / 4.
+        temporal_bias = jnp.logaddexp(recurrence_bias, recent_bias)
+        hist = AttentionBlock(d, self.cfg.heads, name='direct_ace_readout')(
+            query, history, history_valid[:, None, :], temporal_bias)
+        z = MLP((2 * d, d))(jnp.concatenate((spatial, global_read, hist), -1))
+        z = z + nn.gelu(nn.Conv(d, (5,), padding='SAME', name='forecast_temporal_conv')(z))
+        raw = MLP((d, 3), name='speed_mlp')(z)
+        base = jnp.maximum(last_speed_kms[:, None], 1.)
+        median = nn.softplus(base + self.cfg.speed_residual_scale * raw[..., 0])
+        lower = median * jax.nn.sigmoid(raw[..., 1])
+        upper = median + self.cfg.speed_residual_scale * nn.softplus(raw[..., 2])
+        return {'speed_kms': median, 'quantiles_kms': jnp.stack((lower, median, upper), -1)}
+
+
+class SolarWindMMP(nn.Module):
+    cfg: SolarWindConfig
+
+    @nn.compact
+    def __call__(self, ace_1m, ace_5m, context, last_speed_kms, connectivity,
+                 solar: Optional[Mapping] = None, solar_keep: Optional[Array] = None):
+        """Pure forward pass; missing solar encoders are skipped at inference."""
+        cfg = self.cfg
+        b, n = context.shape[0], cfg.sphere_nodes
+        nodes = sphere_grid(n)
+        ace, history, history_mask, history_time = ACEHistoryEncoder(cfg)(ace_1m, ace_5m, context)
+        if solar_keep is None:
+            solar_keep = jnp.zeros((b, 3), dtype=bool)
+        chosen, observed_flags, alignment = {}, {}, []
+        for i, kind in enumerate(MODALITIES):
+            predicted = MissingModalityProjection(cfg, kind, name=f'projection_{kind}')(ace, context, nodes)
+            selected = predicted
+            observed = jnp.zeros(predicted.shape[:2], dtype=bool)
+            mean_time = jnp.zeros(predicted.shape[:2])
+            if solar is not None and kind in solar:
+                teacher, supported, mean_time = SolarTeacher(cfg, kind, name=f'encoder_{kind}')(solar[kind], nodes)
+                observed = supported & solar_keep[:, i, None]
+                selected = jnp.where(observed[..., None], teacher, predicted)
+                target = jax.lax.stop_gradient(teacher)
+                squared = jnp.mean((predicted - target)**2, -1)
+                align_mask = supported & ~solar_keep[:, i, None]
+                alignment.append(jnp.sum(jnp.where(align_mask, squared, 0.)) /
+                                 jnp.maximum(align_mask.sum(), 1))
+            chosen[kind] = selected
+            # Missing slots carry no teacher timestamps, preventing hidden-modality leakage.
+            age = jnp.where(observed, -mean_time / 89., 0.)
+            observed_flags[kind] = jnp.stack((observed.astype(jnp.float32), age), -1)
+        globals_ = jnp.concatenate((chosen['aia'][:, n:], chosen['eve']), 1)
+        global_flags = jnp.concatenate((observed_flags['aia'][:, n:], observed_flags['eve']), 1)
+        globals_ += MLP((cfg.dim,), name='global_provenance')(global_flags)
+        flags = jnp.concatenate((observed_flags['hmi'], observed_flags['aia'][:, :n]), -1)
+        sphere = SphericalFusion(cfg)(chosen['hmi'], chosen['aia'], globals_, flags, ace, context, nodes)
+        out = ForecastDecoder(cfg)(sphere, globals_, ace, history, history_mask, history_time,
+                                  context, last_speed_kms, connectivity, nodes)
+        out['alignment_loss'] = sum(alignment) / max(len(alignment), 1)
+        return out
+
+
+def forecast_loss(outputs, target_kms, target_valid, cfg: SolarWindConfig):
+    """Masked 0.1/0.5/0.9 pinball loss plus MMP alignment; never impute targets."""
+    valid = target_valid.astype(bool) & jnp.isfinite(target_kms)
+    target = jnp.where(valid, target_kms, 0.)
+    error = (target[..., None] - outputs['quantiles_kms']) / cfg.loss_speed_scale
+    levels = jnp.array([.1, .5, .9])
+    pinball = jnp.maximum(levels * error, (levels - 1.) * error)
+    forecast = jnp.sum(jnp.where(valid[..., None], pinball, 0.)) / jnp.maximum(3 * valid.sum(), 1)
+    alignment = outputs['alignment_loss']
+    return forecast + cfg.alignment_weight * alignment, {'forecast': forecast, 'alignment': alignment}
+
+
+def ballistic_connectivity(observer_carrington_xyz: Array, speed_candidates_kms: Array,
+                           distance_km: Array, horizon_minutes: int,
+                           weights: Optional[Array] = None):
+    """Approximate backmapping: observer (B,H,3), speeds (B,K), distance (B,H).
+
+    distance_km is radial distance from a chosen source surface to ACE.
+    Carrington longitude increases westward; use a consistent ephemeris convention.
+    This helper accepts an ACE-only preliminary forecast or fixed speed hypotheses.
     """
-    Nearest-neighbor sampling.
+    # Replace constant-speed ballistic mapping with calibrated coronal connectivity if available.
+    omega = 2. * jnp.pi / 25.38  # Carrington sidereal rate, radians/day.
+    speed = jnp.maximum(speed_candidates_kms, 1.)
+    travel_days = distance_km[..., None] / speed[:, None, :] / 86400.
+    xyz = normalize_xyz(observer_carrington_xyz)
+    lon = jnp.arctan2(xyz[..., 1], xyz[..., 0])[..., None] + omega * travel_days
+    lat = jnp.arcsin(jnp.clip(xyz[..., 2], -1., 1.))[..., None]
+    lat = jnp.broadcast_to(lat, lon.shape)
+    source = jnp.stack((jnp.cos(lat) * jnp.cos(lon), jnp.cos(lat) * jnp.sin(lon), jnp.sin(lat)), -1)
+    if weights is None:
+        weights = jnp.ones_like(speed)
+    weights = jnp.maximum(weights, 0.)
+    weights /= jnp.maximum(weights.sum(-1, keepdims=True), 1e-9)
+    weights = jnp.broadcast_to(weights[:, None], travel_days.shape)
+    lead = jnp.arange(1, horizon_minutes + 1) / 1440.
+    return {'source_xyz': source, 'weight': weights, 'emission_days': lead[None, :, None] - travel_days}
 
-    feat2d:          (B, H, W, C)
-    pixel_coords:    (B, N, 2) in coordinates defined on the original image grid
-    coord_image_size: size of that original image grid, e.g. 16 or 64
 
-    returns:         (B, N, C)
+def pack_image_patches(images, pixel_valid, xyz, xy, on_surface, time_days,
+                       patch_size=16, disk_only=False):
+    """CPU preprocessing for ONE sample; excludes empty patches before CNN work.
+
+    images/mask: (T,H,W,C); xyz: (T,H,W,3); xy: (T,H,W,2);
+    on_surface: (T,H,W); time_days: (T,). Pad returned P across batch on host.
+    Set disk_only=True for HMI, False for AIA. Normalize before this function.
+    Supply calibrated coordinates for the resized image, not original FITS pixels.
     """
-    B, H, W, C = feat2d.shape
-    _, N, _ = pixel_coords.shape
-
-    x = pixel_coords[..., 0]
-    y = pixel_coords[..., 1]
-
-    denom = float(max(coord_image_size - 1, 1))
-    x = x * ((W - 1) / denom)
-    y = y * ((H - 1) / denom)
-
-    x_idx = jnp.clip(jnp.rint(x).astype(jnp.int32), 0, W - 1)
-    y_idx = jnp.clip(jnp.rint(y).astype(jnp.int32), 0, H - 1)
-
-    b_idx = jnp.arange(B, dtype=jnp.int32)[:, None]
-    sampled = feat2d[b_idx, y_idx, x_idx]  # (B,N,C)
-    return sampled
-
-
-class GalaxyTokenEncoder(nn.Module):
-    token_dim: int
-    coord_image_size: int
-    activation: Callable = nn.gelu
-
-    @nn.compact
-    def __call__(
-        self,
-        gal_features: jnp.ndarray,
-        gal_pixel_coords: jnp.ndarray,
-        image_feats_2d: Sequence[jnp.ndarray],
-        gal_mask: jnp.ndarray,
-    ) -> jnp.ndarray:
-        """
-        gal_features:    (B, N, Fg)   e.g. [x, y, vz, Ngal]
-        gal_pixel_coords:(B, N, 2)
-        gal_mask:        (B, N)
-
-        returns:
-            galaxy tokens: (B, N, token_dim)
-        """
-        sampled_feats = [
-            sample_2d_features_at_pixels(feat, gal_pixel_coords, self.coord_image_size)
-            for feat in image_feats_2d
-        ]
-        img_local = jnp.concatenate(sampled_feats, axis=-1)  # (B,N,sumC)
-
-        denom = float(max(self.coord_image_size - 1, 1))
-        pix_norm = gal_pixel_coords / denom
-        pix_norm = 2.0 * pix_norm - 1.0
-
-        x = jnp.concatenate([gal_features, pix_norm, img_local], axis=-1)
-        x = MLP([self.token_dim, self.token_dim, self.token_dim], activate_last=True)(x)
-
-        x = x * gal_mask[..., None]
-        return x
-
-
-class SourceShapeEncoder(nn.Module):
-    """
-    Weak-lensing source-galaxy branch (replaces the projected mass image).
-
-    Per-galaxy MLP embedding of the 7 source features -> mean-pooled per cell
-    of the (grid_size x grid_size) shape grid via segment ops (rows arrive
-    pre-sorted by cell id from the dataset) -> concat a log1p(count) channel
-    -> stride-2 conv stages down to (target_size x target_size, out_ch).
-
-    Padded galaxies must carry cell id = grid_size**2; they land in a dummy
-    segment that is dropped, so no separate validity mask is needed.
-    """
-    embed_dim: int          # per-galaxy embedding length (cfg.src_embed_dim)
-    out_ch: int             # channels of the reduced feature map
-    grid_size: int          # S: shape grid resolution (cfg.shape_grid_size)
-    target_size: int        # output resolution, matches the conditioning images
-    activation: Callable = nn.gelu
-
-    @nn.compact
-    def __call__(
-        self,
-        src_features: jnp.ndarray,
-        src_cell_id: jnp.ndarray,
-        src_log_count: jnp.ndarray,
-    ) -> jnp.ndarray:
-        """
-        src_features:  (B, N, 7)  e1, e2, ix, iy, z_s, z_lens, cell_frac (raw)
-        src_cell_id:   (B, N)     int32, iy*S + ix; padded rows = S*S
-        src_log_count: (B, S, S, 1)  log1p(sources per cell)
-
-        returns: (B, target_size, target_size, out_ch)
-        """
-        B, N, _ = src_features.shape
-        S = self.grid_size
-        n_seg = S * S + 1  # + dummy segment for padded rows
-
-        # Fixed rescaling so all inputs are O(1): cell coords -> [-1, 1],
-        # cell_frac -> ~1 for a uniform field (raw values are ~1/S^2).
-        f = src_features
-        x_in = jnp.stack([
-            f[..., 0],                                     # e1
-            f[..., 1],                                     # e2
-            (f[..., 2] + 0.5) / S * 2.0 - 1.0,             # ix -> [-1, 1]
-            (f[..., 3] + 0.5) / S * 2.0 - 1.0,             # iy -> [-1, 1]
-            f[..., 4],                                     # z_s
-            f[..., 5],                                     # z_lens
-            f[..., 6] * float(S * S),                      # cell_frac
-        ], axis=-1)
-
-        emb = MLP([2 * self.embed_dim, self.embed_dim], activate_last=True)(x_in)  # (B,N,E)
-
-        def cell_mean(e, cid):
-            sums = jax.ops.segment_sum(
-                e, cid, num_segments=n_seg, indices_are_sorted=True)
-            cnts = jax.ops.segment_sum(
-                jnp.ones((e.shape[0],), e.dtype), cid,
-                num_segments=n_seg, indices_are_sorted=True)
-            return sums[:-1] / jnp.maximum(cnts[:-1], 1.0)[:, None]  # drop dummy
-
-        h = jax.vmap(cell_mean)(emb, src_cell_id)          # (B, S*S, E)
-        h = h.reshape(B, S, S, self.embed_dim)             # [iy, ix] = (H, W)
-        h = jnp.concatenate([h, src_log_count], axis=-1)   # (B, S, S, E+1)
-
-        size = S
-        assert size % self.target_size == 0, \
-            f"shape grid {S} not reducible to {self.target_size} by stride-2 convs"
-        while size > self.target_size:
-            h = nn.Conv(self.out_ch, kernel_size=(3, 3), strides=(2, 2), padding="SAME")(h)
-            h = nn.GroupNorm(num_groups=min(8, self.out_ch))(h)
-            h = self.activation(h)
-            size //= 2
-
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3), padding="SAME")(h)
-        h = self.activation(h)
-        return h
-
-
-class XrayEncoder(nn.Module):
-    """
-    Mock-Chandra X-ray branch.
-
-    Unlike every other input, the X-ray maps live on a fixed *angular* grid
-    (a 20' ACIS-I field), while cond_images and the shape grid are on a fixed
-    *physical* +/-fov_mpc grid. The X-ray field is therefore only 0.7-2.6 Mpc
-    across depending on z_lens -- 7-26% of the conditioning FoV, varying by
-    3.6x across the dataset -- so it cannot be strided down to target_size the
-    way SourceShapeEncoder is. That reduction is legitimate there because the
-    shape grid and cond_images cover the same +/-fov_mpc, so an 8x8 block of
-    shape cells is exactly one conditioning pixel. Here, pixel (i,j) is at a
-    different physical place in every sample.
-
-    So each X-ray pixel is treated as a measurement at a known physical
-    position: a per-pixel MLP embeds it, and the embeddings are mean-pooled
-    into whichever cell of the (target_size x target_size) conditioning grid
-    the pixel physically lands in, using the sample's own xray_mpc_per_pix.
-    The MLP needs no xy input -- it is a learned reprojection of one pixel's
-    photometry, and the scatter does the placing.
-
-    Most conditioning cells fall outside the X-ray field entirely. Rather than
-    zero-filling them, the same MLP is evaluated once per sample on a sentinel
-    token (out-of-range brightnesses, both mask bits 0), and that learned
-    baseline fills them -- so 'no data' is a value the network picks rather
-    than an arbitrary zero.
-
-    Two mask bits separate the three states a pixel can be in:
-      xray_mask=1, density_mask=1  detected: expmap > 0 and counts > min_counts
-      xray_mask=0, density_mask=1  observed but dark: a real upper limit
-      xray_mask=0, density_mask=0  never observed: off-detector, or off-field
-    density_mask must come from expmap > 0, which is what separates the ~24%
-    of the frame outside the ACIS-I footprint (corners, chip gaps) from a
-    genuine non-detection. xray_mask alone cannot: it already folds that in.
-
-    At target_size = 16 the field covers only 1.2-4.2 cells, so the branch is
-    effectively a mass/dynamical-state proxy. Nothing here assumes that: raise
-    target_size to 64 or 128 and the same scatter puts the emission in the
-    right cells, with ~15-194 pixels per cell instead of ~950-12,300.
-    """
-    embed_dim: int          # per-pixel embedding length (cfg.xray_embed_dim)
-    out_ch: int             # channels of the reduced feature map
-    grid_size: int          # G: Chandra grid resolution (cfg.xray_grid_size)
-    target_size: int        # output resolution, matches the conditioning images
-    fov_mpc: float          # half-extent of the conditioning grid (cfg.map_fov_mpc)
-    # Both maps are stored log10 z-scored. Over the valid pixels those z-scores
-    # span [-1.0, +7.0] (counts) and [-1.9, +6.5] (mosaic), so -5 is clear of
-    # both and is only ever the address of the learned no-data token, never a
-    # brightness. log10(0 counts) is -inf, so a sentinel is required regardless.
-    sentinel_z: float = -5.0
-    activation: Callable = nn.gelu
-
-    @nn.compact
-    def __call__(
-        self,
-        xray_maps: jnp.ndarray,
-        xray_scalars: jnp.ndarray,
-    ) -> jnp.ndarray:
-        """
-        xray_maps:    (B, G, G, 4)  mosaic_z, counts_z, xray_mask, density_mask
-                                    (mosaic/counts already log10 z-scored by the
-                                    dataset build; both masks are 0/1)
-        xray_scalars: (B, 3)        z_lens, log10 t_exp_ks, log10 mpc_per_pix (raw)
-
-        returns: (B, target_size, target_size, out_ch)
-        """
-        B = xray_maps.shape[0]
-        G = self.grid_size
-        T = self.target_size
-        n_seg = T * T
-
-        scal = jnp.stack([
-            (xray_scalars[:, 0] - 0.075) / 0.026,     # z_lens
-            (xray_scalars[:, 1] - 1.5) / 0.25,        # log10 t_exp_ks
-            (xray_scalars[:, 2] + 2.0) / 0.3,         # log10 mpc_per_pix
-        ], axis=-1)                                                   # (B,3)
-
-
-        mpc_per_pix = 10.0 ** xray_scalars[:, 2]                      # (B,)
-        off = jnp.arange(G, dtype=jnp.float32) + 0.5 - 0.5 * G        # (G,)
-        d_mpc = off[None, :] * mpc_per_pix[:, None]                   # (B,G) from centre
-        idx = jnp.floor((d_mpc + self.fov_mpc) / (2.0 * self.fov_mpc) * T)
-        idx = jnp.clip(idx, 0, T - 1).astype(jnp.int32)               # (B,G)
-
-        cell_id = (idx[:, :, None] * T + idx[:, None, :]).reshape(B, G * G)
-
-        m = xray_maps.reshape(B, G * G, 4)
-        tokens = jnp.concatenate(
-            [m, jnp.broadcast_to(scal[:, None, :], (B, G * G, 3))], axis=-1)
-
-        pixel_mlp = MLP([2 * self.embed_dim, self.embed_dim], activate_last=True)
-        emb = pixel_mlp(tokens)                                       # (B,GG,E)
-
-        sentinel_in = jnp.concatenate([
-            jnp.full((B, 2), self.sentinel_z, dtype=tokens.dtype),    # mosaic, counts
-            jnp.zeros((B, 2), dtype=tokens.dtype),                    # both mask bits
-            scal.astype(tokens.dtype),
-        ], axis=-1)                                                   # (B,7)
-        sentinel = pixel_mlp(sentinel_in)                             # (B,E)
-
-        detected = m[..., 2]                                          # (B,GG)
-
-        def pool(e, cid, det):
-            ones = jnp.ones_like(det)
-            return (jax.ops.segment_sum(e, cid, num_segments=n_seg),
-                    jax.ops.segment_sum(ones, cid, num_segments=n_seg),
-                    jax.ops.segment_sum(det, cid, num_segments=n_seg))
-
-        sums, n_tok, n_det = jax.vmap(pool)(emb, cell_id, detected)
-
-        mean = sums / jnp.maximum(n_tok, 1.0)[..., None]              # (B,T*T,E)
-        # Cells the X-ray field never reaches take the learned baseline.
-        h = jnp.where((n_tok > 0)[..., None], mean, sentinel[:, None, :])
-
-        # How much of the cell was actually detected 
-        log_n_det = jnp.log1p(n_det)[..., None] / jnp.log1p(float(G * G))
-        frac_det = (n_det / jnp.maximum(n_tok, 1.0))[..., None]
-        h = jnp.concatenate([h, log_n_det, frac_det], axis=-1)        # (B,T*T,E+2)
-        h = h.reshape(B, T, T, self.embed_dim + 2)                    # [iy, ix]
-
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3), padding="SAME")(h)
-        h = nn.GroupNorm(num_groups=min(8, self.out_ch))(h)
-        h = self.activation(h)
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3), padding="SAME")(h)
-        h = self.activation(h)
-        return h
-
-
-class QueryCrossAttention3D(nn.Module):
-    query_dim: int
-    num_heads: int
-    activation: Callable = nn.gelu
-
-    @nn.compact
-    def __call__(
-        self,
-        galaxy_tokens: jnp.ndarray,
-        gal_mask: jnp.ndarray,
-        time_emb: jnp.ndarray,
-        zdim: int,
-        ydim: int,
-        xdim: int,
-    ) -> jnp.ndarray:
-        """
-        galaxy_tokens: (B, N, Dtok)
-        gal_mask:      (B, N)
-        time_emb:      (B, T)
-
-        returns:
-            cond_latent: (B, Z, Y, X, query_dim)
-        """
-        B, N, _ = galaxy_tokens.shape
-
-        coords = make_3d_coord_grid(zdim, ydim, xdim)       # (Z,Y,X,3)
-        q_pos = coords.reshape(-1, 3)                       # (Q,3)
-        Q = q_pos.shape[0]
-
-        base_query = self.param(
-            "base_query",
-            nn.initializers.normal(stddev=0.02),
-            (Q, self.query_dim),
-        )
-
-        q_pos_emb = MLP([self.query_dim, self.query_dim], activate_last=True)(q_pos)  # (Q,D)
-
-        t_proj = nn.Dense(self.query_dim)(time_emb)         # (B,D)
-        t_proj = t_proj[:, None, :]                         # (B,1,D)
-
-        queries = base_query[None, :, :] + q_pos_emb[None, :, :] + t_proj  # (B,Q,D)
-
-        attn_mask = nn.make_attention_mask(
-            jnp.ones((B, Q), dtype=jnp.float32),
-            gal_mask.astype(jnp.float32),
-        )  # (B,1,Q,N)
-
-        h = nn.MultiHeadDotProductAttention(
-            num_heads=self.num_heads,
-            qkv_features=self.query_dim,
-            out_features=self.query_dim,
-            dropout_rate=0.0,
-            deterministic=True,
-        )(queries, galaxy_tokens, mask=attn_mask)
-
-        h = nn.LayerNorm()(h + queries)
-        mlp_out = MLP([2 * self.query_dim, self.query_dim], activate_last=False)(h)
-        h = nn.LayerNorm()(h + mlp_out)
-
-        h = h.reshape(B, zdim, ydim, xdim, self.query_dim)
-        return h
-
-
-class FusionBlock3D(nn.Module):
-    out_ch: int
-    activation: Callable = nn.gelu
-
-    @nn.compact
-    def __call__(self, a: jnp.ndarray, b: jnp.ndarray) -> jnp.ndarray:
-        """
-        a, b: (B, Z, Y, X, C)
-        """
-        h = jnp.concatenate([a, b], axis=-1)
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3, 3), padding="SAME")(h)
-        h = self.activation(h)
-        h = nn.Conv(self.out_ch, kernel_size=(3, 3, 3), padding="SAME")(h)
-        h = self.activation(h)
-        return h
-
-
-class ConditioningPyramid3D(nn.Module):
-    channels: Sequence[int]
-    activation: Callable = nn.gelu
-
-    @nn.compact
-    def __call__(self, cond0: jnp.ndarray):
-        """
-        Build multiscale conditioning volumes from a full-resolution fused volume.
-
-        cond0: (B, Z, Y, X, channels[0])
-
-        returns:
-            [cond0, cond1, cond2, ...]
-        """
-        feats = [cond0]
-        x = cond0
-        for ch in self.channels[1:]:
-            x = Downsample3D(ch)(x)
-            x = self.activation(x)
-            x = nn.Conv(ch, kernel_size=(3, 3, 3), padding="SAME")(x)
-            x = self.activation(x)
-            feats.append(x)
-        return feats
-
-
-@dataclass
-class DiffusionModelConfig:
-    base_channels: int = 32
-    channel_mults: Sequence[int] = (1, 2, 4)
-    time_emb_dim: int = 128
-    out_channels: int = 1
-
-    galaxy_token_dim: int = 128
-    num_attention_heads: int = 4
-
-    # Pixel coordinate system size for gal_pixel_coords
-    # Use 16 for your new low-resolution dataset, 64 for the old one.
-    coord_image_size: int = 16
-
-    # Weak-lensing source-galaxy branch (shape_dynamics dataset)
-    src_embed_dim: int = 32       # per-source-galaxy embedding length
-    src_out_ch: int = 32          # channels of the reduced shear feature map
-    shape_grid_size: int = 128    # S: source cell grid (h5 attr 'shape_grid_size')
-
-    # Mock-Chandra X-ray branch (shape_dynamics dataset)
-    xray_embed_dim: int = 32      # per-pixel embedding length
-    xray_out_ch: int = 32         # channels of the reduced xray feature map
-    xray_grid_size: int = 128     # G: Chandra grid (h5 attr 'xray_grid_size')
-    xray_sentinel_z: float = -5.0  # log10 z-score standing for 'no data'
-    # Half-extent of the conditioning/shape grids, in Mpc (h5 attr
-    # 'map_fov_mpc'). The X-ray branch needs it because its own grid is
-    # angular: it is what converts xray_mpc_per_pix into a cell index.
-    map_fov_mpc: float = 5.0
-
-
-class ConditionalUNet3D(nn.Module):
-    cfg: DiffusionModelConfig
-
-    @nn.compact
-    def __call__(
-        self,
-        noisy_cube: jnp.ndarray,
-        timesteps: jnp.ndarray,
-        cond_images: jnp.ndarray,
-        gal_features: jnp.ndarray,
-        gal_pixel_coords: jnp.ndarray,
-        gal_mask: jnp.ndarray,
-        src_features: jnp.ndarray,
-        src_cell_id: jnp.ndarray,
-        src_log_count: jnp.ndarray,
-        xray_maps: Optional[jnp.ndarray] = None,
-        xray_scalars: Optional[jnp.ndarray] = None,
-    ) -> jnp.ndarray:
-        """
-        noisy_cube:       (B, Z, Y, X, 1)      e.g. (B,16,16,16,1)
-        timesteps:        (B,)
-        cond_images:      (B, H, W, C)         e.g. (B,16,16,3)
-        gal_features:     (B, N, Fg)           e.g. [x, y, vz, Ngal]
-        gal_pixel_coords: (B, N, 2)
-        gal_mask:         (B, N)
-        src_features:     (B, Ns, 7)           e1, e2, ix, iy, z_s, z_lens, cell_frac
-        src_cell_id:      (B, Ns)              int32; padded rows = shape_grid_size**2
-        src_log_count:    (B, S, S, 1)         log1p(sources per shape-grid cell)
-        xray_maps:        (B, G, G, 4)         mosaic_z, counts_z, xray_mask,
-                                               density_mask; None disables the branch
-        xray_scalars:     (B, 3)               z_lens, log10 t_exp_ks, log10 mpc_per_pix
-        """
-        time_emb = sinusoidal_time_embedding(timesteps, self.cfg.time_emb_dim)
-        time_emb = MLP(
-            [self.cfg.time_emb_dim, self.cfg.time_emb_dim],
-            activate_last=True,
-        )(time_emb)
-
-        chs = [self.cfg.base_channels * m for m in self.cfg.channel_mults]
-
-        # ------------------------------------------------------------
-        # Weak-lensing source-galaxy branch -> 2D feature map fused
-        # channel-wise into the conditioning images (the slot the projected
-        # mass map used to occupy)
-        # ------------------------------------------------------------
-        shear2d = SourceShapeEncoder(
-            embed_dim=self.cfg.src_embed_dim,
-            out_ch=self.cfg.src_out_ch,
-            grid_size=self.cfg.shape_grid_size,
-            target_size=cond_images.shape[1],
-        )(src_features, src_cell_id, src_log_count)     # (B,H,W,src_out_ch)
-
-        # ------------------------------------------------------------
-        # Mock-Chandra X-ray branch -> the same 2D feature map. Optional, so a
-        # dynamics/lensing-only dataset still runs; see XrayEncoder for why it
-        # scatters by physical position instead of striding like the branch
-        # above.
-        # ------------------------------------------------------------
-        extra_2d = [shear2d]
-        if xray_maps is not None:
-            xray2d = XrayEncoder(
-                embed_dim=self.cfg.xray_embed_dim,
-                out_ch=self.cfg.xray_out_ch,
-                grid_size=self.cfg.xray_grid_size,
-                target_size=cond_images.shape[1],
-                fov_mpc=self.cfg.map_fov_mpc,
-                sentinel_z=self.cfg.xray_sentinel_z,
-            )(xray_maps, xray_scalars)                  # (B,H,W,xray_out_ch)
-            extra_2d.append(xray2d)
-
-        cond_images = jnp.concatenate([cond_images, *extra_2d], axis=-1)
-
-        # ------------------------------------------------------------
-        # 2D image branch
-        # ------------------------------------------------------------
-        cond_feats_2d = Conditioning2DEncoder(channels=chs)(cond_images)
-        # For 16x16 input and chs=[32,64,128]:
-        # cond_feats_2d = [16x16x32, 8x8x64, 4x4x128]
-
-        # ------------------------------------------------------------
-        # Galaxy token branch
-        # ------------------------------------------------------------
-        galaxy_tokens = GalaxyTokenEncoder(
-            token_dim=self.cfg.galaxy_token_dim,
-            coord_image_size=self.cfg.coord_image_size,
-        )(
-            gal_features=gal_features,
-            gal_pixel_coords=gal_pixel_coords,
-            image_feats_2d=cond_feats_2d,
-            gal_mask=gal_mask,
-        )  # (B,N,Dtok)
-
-        # ------------------------------------------------------------
-        # Full-resolution conditioning from image branch
-        # ------------------------------------------------------------
-        z0, y0, x0 = noisy_cube.shape[1:4]
-        img_cond0 = Lift2DTo3D(out_ch=chs[0])(cond_feats_2d[0], zdim=z0)  # (B,Z,Y,X,chs[0])
-
-        # ------------------------------------------------------------
-        # Full-resolution conditioning from galaxy branch
-        # ------------------------------------------------------------
-        gal_cond0 = QueryCrossAttention3D(
-            query_dim=chs[0],
-            num_heads=self.cfg.num_attention_heads,
-        )(
-            galaxy_tokens=galaxy_tokens,
-            gal_mask=gal_mask,
-            time_emb=time_emb,
-            zdim=z0,
-            ydim=y0,
-            xdim=x0,
-        )  # (B,Z,Y,X,chs[0])
-
-        # ------------------------------------------------------------
-        # Fuse the two conditioning volumes BEFORE the U-Net downsampling
-        # ------------------------------------------------------------
-        cond0 = FusionBlock3D(out_ch=chs[0])(gal_cond0, img_cond0)  # full-res fused conditioning
-
-        # Build conditioning pyramid by downsampling the fused full-res volume
-        cond_volumes = ConditioningPyramid3D(channels=chs)(cond0)
-        # Example for 16^3:
-        # cond_volumes = [16^3x32, 8^3x64, 4^3x128]
-
-        # ------------------------------------------------------------
-        # 3D U-Net
-        # ------------------------------------------------------------
-        x = nn.Conv(chs[0], kernel_size=(3, 3, 3), padding="SAME")(noisy_cube)
-
-        skips = []
-        for level, ch in enumerate(chs[:-1]):
-            cond_xyz = cond_volumes[level]
-
-            x = ResBlock3D(ch, time_dim=self.cfg.time_emb_dim)(x, time_emb, cond_xyz)
-            x = ResBlock3D(ch, time_dim=self.cfg.time_emb_dim)(x, time_emb, cond_xyz)
-            skips.append(x)
-
-            x = Downsample3D(chs[level + 1])(x)
-
-        bottleneck_cond = cond_volumes[-1]
-        x = ResBlock3D(chs[-1], time_dim=self.cfg.time_emb_dim)(x, time_emb, bottleneck_cond)
-        x = ResBlock3D(chs[-1], time_dim=self.cfg.time_emb_dim)(x, time_emb, bottleneck_cond)
-
-        for level, (ch, skip) in enumerate(zip(reversed(chs[:-1]), reversed(skips))):
-            x = Upsample3D(ch)(x)
-
-            min_z = min(x.shape[1], skip.shape[1])
-            min_y = min(x.shape[2], skip.shape[2])
-            min_x = min(x.shape[3], skip.shape[3])
-
-            x = x[:, :min_z, :min_y, :min_x, :]
-            skip = skip[:, :min_z, :min_y, :min_x, :]
-
-            x = jnp.concatenate([x, skip], axis=-1)
-
-            cond_xyz = cond_volumes[len(chs[:-1]) - 1 - level]
-            cond_xyz = cond_xyz[:, :min_z, :min_y, :min_x, :]
-
-            x = ResBlock3D(ch, time_dim=self.cfg.time_emb_dim)(x, time_emb, cond_xyz)
-            x = ResBlock3D(ch, time_dim=self.cfg.time_emb_dim)(x, time_emb, cond_xyz)
-
-        x = nn.GroupNorm(num_groups=min(8, x.shape[-1]))(x)
-        x = nn.gelu(x)
-        x = nn.Conv(self.cfg.out_channels, kernel_size=(3, 3, 3), padding="SAME")(x)
-        return x
+    images = np.asarray(images)
+    valid = np.asarray(pixel_valid, bool) & np.isfinite(images)
+    surface = np.asarray(on_surface, bool)
+    if disk_only:
+        valid = valid & surface[..., None]
+    nt, height, width, channels = images.shape
+    p = patch_size
+    if height % p or width % p:
+        raise ValueError('Pad image/geometry to a multiple of patch_size with invalid pixels')
+    result = {k: [] for k in ('patches', 'pixel_valid', 'xyz', 'xy', 'time_days', 'on_surface', 'valid')}
+    for t in range(nt):
+        if not np.isfinite(time_days[t]) or time_days[t] > 0:
+            continue
+        for iy in range(0, height, p):
+            for ix in range(0, width, p):
+                region = (t, slice(iy, iy+p), slice(ix, ix+p))
+                m = valid[region]
+                if not m.any():
+                    continue
+                pm = m.any(-1)
+                sm = pm & surface[region]
+                on = bool(sm.any())
+                loc = np.nan_to_num(np.asarray(xyz)[region][sm].mean(0)) if on else np.zeros(3)
+                loc = loc / max(np.linalg.norm(loc), 1e-6)
+                result['patches'].append(np.where(m, images[region], 0.))
+                result['pixel_valid'].append(m)
+                result['xyz'].append(loc)
+                result['xy'].append(np.nan_to_num(np.asarray(xy)[region][pm].mean(0)))
+                result['time_days'].append(time_days[t])
+                result['on_surface'].append(on)
+                result['valid'].append(True)
+                # Limb-straddling AIA patches use surface coordinates; reduce patch size if needed.
+    if not result['valid']:
+        return {'patches': np.zeros((1,p,p,channels), np.float32),
+                'pixel_valid': np.zeros((1,p,p,channels), bool), 'xyz': np.zeros((1,3), np.float32),
+                'xy': np.zeros((1,2), np.float32), 'time_days': np.zeros(1, np.float32),
+                'on_surface': np.zeros(1, bool), 'valid': np.zeros(1, bool)}
+    return {k: np.asarray(v, dtype=bool if k in ('pixel_valid','on_surface','valid') else np.float32)
+            for k, v in result.items()}
+
+
+def split_forecast(t0, solar_end, validation_end, archive_end):
+    """UTC datetime inputs; entire (t0,t0+72h] target must lie within one split."""
+    from datetime import timedelta
+    end = t0 + timedelta(hours=72)
+    if end <= solar_end:
+        return 'train'
+    if t0 >= solar_end and end <= validation_end:
+        return 'validation'
+    if t0 >= validation_end and end <= archive_end:
+        return 'test'
+    return None
+
+
+def smoke_test():
+    """Small synthetic initialization, missingness, leakage and gradient checks."""
+    cfg = SolarWindConfig(dim=16, heads=2, sphere_nodes=12, ace_latents=4,
+                          global_slots=2, horizon_minutes=8, ace_layers=1,
+                          sphere_layers=1, local_neighbors=4)
+    b = 1
+    def windows(features):
+        out = []
+        for lo, hi in HISTORY_WINDOWS_DAYS:
+            out.append({'values': jnp.ones((b, 6, features)),
+                        'valid': jnp.ones((b, 6, features), bool),
+                        'age_minutes': jnp.zeros((b, 6, features)),
+                        'time_days': jnp.linspace(lo, hi, 6)[None]})
+        return tuple(out)
+    one, five = windows(9), windows(10)
+    context = jnp.zeros((b, 5))
+    observer = jnp.broadcast_to(jnp.array([1.,0.,0.]), (b,cfg.horizon_minutes,3))
+    conn = ballistic_connectivity(observer, jnp.array([[350.,450.,600.]]),
+                                  jnp.full((b,cfg.horizon_minutes), 1.48e8), cfg.horizon_minutes)
+    def image(channels):
+        xyz = sphere_grid(cfg.sphere_nodes)[:3][None]
+        return {'patches': jnp.ones((b,3,4,4,channels)),
+                'pixel_valid': jnp.ones((b,3,4,4,channels),bool), 'xyz': xyz,
+                'xy': jnp.zeros((b,3,2)), 'time_days': jnp.array([[-1.,-27.,-54.]]),
+                'on_surface': jnp.array([[True,True,False]]), 'valid': jnp.ones((b,3),bool)}
+    solar = {'hmi': image(3), 'aia': image(4),
+             'eve': {'values': jnp.ones((b,3,6)), 'valid': jnp.ones((b,3,6),bool),
+                     'time_days': jnp.array([[-1.,-27.,-54.]])}}
+    model = SolarWindMMP(cfg)
+    args = (one, five, context, jnp.array([430.]), conn)
+    variables = model.init(jax.random.PRNGKey(0), *args, solar, jnp.ones((b,3),bool))
+    ace_only = model.apply(variables, *args)
+    masked = model.apply(variables, *args, solar, jnp.zeros((b,3),bool))
+    np.testing.assert_allclose(ace_only['speed_kms'], masked['speed_kms'], rtol=1e-6)
+    altered = jax.tree_util.tree_map(lambda x: x, solar)
+    altered['aia'] = dict(solar['aia'], patches=solar['aia']['patches'] * 100)
+    hidden = model.apply(variables, *args, altered, jnp.zeros((b,3),bool))
+    np.testing.assert_allclose(masked['speed_kms'], hidden['speed_kms'], rtol=1e-6)
+    empty = tuple(dict(w, values=jnp.full_like(w['values'], jnp.nan), valid=jnp.zeros_like(w['valid'])) for w in one)
+    missing = model.apply(variables, empty, five, context, jnp.array([430.]), conn)
+    assert np.isfinite(np.asarray(missing['quantiles_kms'])).all()
+    empty_five = tuple(dict(w, valid=jnp.zeros_like(w['valid'])) for w in five)
+    all_missing = model.apply(variables, empty, empty_five, context, jnp.array([430.]), conn)
+    assert np.isfinite(np.asarray(all_missing['quantiles_kms'])).all()
+    no_targets, _ = forecast_loss(ace_only, jnp.full((b,cfg.horizon_minutes),jnp.nan),
+                                  jnp.zeros((b,cfg.horizon_minutes),bool), cfg)
+    assert float(no_targets) == 0.
+    quantiles = np.asarray(ace_only['quantiles_kms'])
+    assert quantiles.shape == (b,cfg.horizon_minutes,3)
+    assert (np.diff(quantiles, axis=-1) >= 0).all()
+    def objective(params):
+        out = model.apply({'params': params}, *args, solar, jnp.ones((b,3),bool))
+        return forecast_loss(out, jnp.full((b,cfg.horizon_minutes),450.),
+                             jnp.ones((b,cfg.horizon_minutes),bool), cfg)[0]
+    loss, grad = jax.value_and_grad(objective)(variables['params'])
+    assert np.isfinite(float(loss))
+    assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree_util.tree_leaves(grad))
+    from dataclasses import replace
+    full_cfg = replace(cfg, horizon_minutes=4320)
+    full_observer = jnp.broadcast_to(jnp.array([1.,0.,0.]), (b,4320,3))
+    full_conn = ballistic_connectivity(full_observer, jnp.array([[350.,450.,600.]]),
+                                       jnp.full((b,4320),1.48e8), 4320)
+    full = SolarWindMMP(full_cfg).apply(variables, one, five, context, jnp.array([430.]), full_conn)
+    assert full['speed_kms'].shape == (b,4320)
+    assert np.isfinite(np.asarray(full['speed_kms'])).all()
+    print('Passed: 4320-minute output, ACE-only inference, hidden-input isolation, all-missing inputs/targets, quantiles, gradients.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--smoke-test', action='store_true')
+    args = parser.parse_args()
+    if args.smoke_test:
+        smoke_test()
+    else:
+        parser.print_help()

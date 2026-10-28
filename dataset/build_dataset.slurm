@@ -1,46 +1,37 @@
 #!/bin/bash
-#SBATCH --job-name=bahamas_dataset
-#SBATCH --output=/home/habjan.e/TNG/Sandbox_notebooks/phase_space_recon/shape_dynamics_slurm_logs/build_bahamas_dataset_%j.log
+#SBATCH --job-name=build_cache
+#SBATCH --output=/scratch/habjan.e/solar_data/logs/%x_%A_%a.log
+#SBATCH --array=0-171%24
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
-#SBATCH --time=2-00:00:00
-#SBATCH --mem=120G
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=64G
+#SBATCH --time=02:00:00
 #SBATCH --partition=short
 
-# Stage 2: needs the photon lists from xray_photons.slurm to already be in
-# CFG_XRAY.photon_dir; the build refuses to start if any are missing.
+# Build the training cache in /scratch/habjan.e/solar_data/cache (see build_dataset.py).
 #
-# The X-ray observation dominates the cost. It is now a single ACIS-I pointing
-# per sample rather than a 3x3 mosaic (LoVoCCS's X-ray coverage is archival
-# Chandra/XMM, not a designed survey), which measured at ~52 s per sample on a
-# mid-sized cluster against the mosaic's 2-4.5 min. 2500 samples is then
-# ~36 core-hours, a few hours on 16 workers.
+# Task ids:   0-65   v2 AIA 171/193/211, HMI Bx/By/Bz: product = id // 11, year = 2010 + id % 11
+#             66-169 v1 AIA 4500, one monthly tar each
+#             170    EVE
+#             171    ACE (1m/5m/1h grids + hourly position)
 #
-# Memory: the old 3x3 mosaic peaked at 3.7 GB per worker on the worst case
-# (most massive cluster, lowest-z photon list, fattest event list); one pointing
-# is well under that. 120G lands on one of the 257 GB nodes with room to spare.
-# Drop to --cpus-per-task=12 --mem=62G if the queue for a large-memory node
-# is long.
+# A v2 task decodes one product-year (~40-85k images, 20-65 GB) into a
+# (n, 64, 64) float32 array of 0.7-1.4 GB; the NaN scan of the same data took
+# <10 min per task. Measured peak: 30 GB for AIA 193 2010 (47k frames, 6.5 min),
+# mostly the parsed header JSON; the 85k-frame years need roughly twice that.
+# ACE parses ~37k daily files into ~13M 1-min rows and needs the most memory.
+# The whole cache comes to ~65 GB.
 #
-# Each sample also solves R500c and sums L_X500c from the particles (~2 s,
-# memoised per worker per cluster) so the sample can be checked against
-# LoVoCCS's L_X > 1e44 erg/s selection after the fact.
-#
-# Set CFG_XRAY.enabled = False for a dynamics/lensing-only build, which runs in
-# minutes and needs none of this.
-
-export OMP_NUM_THREADS=1
-export MKL_NUM_THREADS=1
-export OPENBLAS_NUM_THREADS=1
-export NUMEXPR_NUM_THREADS=1
+# Every output is written to a temp name and renamed, so a rerun of failed ids
+# (`--array=<ids>`) is safe. Once all tasks finish, compute the normalisation
+# constants and paste them into model/train_mmp.py NORM:
+#   $CONDA_PREFIX/bin/python dataset/build_dataset.py stats
 
 source ~/miniconda3/etc/profile.d/conda.sh
-conda activate cl_dyn
-
-# `conda activate` swaps the env into the slot the base env already occupied in
-# PATH, which on this cluster sits *behind* /shared/EL9/.../anaconda3/2024.06/bin.
-# A bare `python3` therefore resolves to the shared Anaconda 3.12, which has no
-# soxs/pyxsim/yt. Call the env's interpreter by absolute path instead.
+conda activate solar_ws
+# Absolute path: `conda activate` can leave the shared Anaconda ahead of the
+# env in PATH, so a bare python3 may not be solar_ws.
 PYTHON="$CONDA_PREFIX/bin/python"
 
-"$PYTHON" /home/habjan.e/TNG/cluster_deprojection/dataset/BAHAMAS/build_bahamas_dataset.py
+"$PYTHON" /home/habjan.e/solar_challenge/solar_wind_pred/dataset/build_dataset.py \
+    task --id "$SLURM_ARRAY_TASK_ID" --threads 4
