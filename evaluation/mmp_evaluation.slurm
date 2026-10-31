@@ -1,33 +1,26 @@
 #!/bin/bash
-#SBATCH --job-name=cd_posterior_sampler
-#SBATCH --output=/home/habjan.e/TNG/Sandbox_notebooks/phase_space_recon/cond_diff_slurm_logs/cd_posterior_%j.log
-#SBATCH --time=8:00:00
+#SBATCH --job-name=mmp_eval
+#SBATCH --output=/scratch/habjan.e/solar_data/logs/%x_%j.log
+#SBATCH --time=1:00:00
 #SBATCH --mem=32G
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:a100:1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=8
 
-# Load CUDA module
-module load cuda/12.3.0
+# Score <run>_best on the test split (evaluation/mmp_evaluation.py). ACE-only, so
+# no image cache is loaded: ~1 GB of ACE arrays, then ~4.2k forecasts.
+# Results: /scratch/habjan.e/solar_data/evaluation/<run>_best_<split>/
 
-# Activate the conda environment with JAX+CUDA support
 source ~/miniconda3/etc/profile.d/conda.sh
-conda activate cl_dyn
+conda activate solar_ws
+PYTHON="$CONDA_PREFIX/bin/python"
 
-# Unset any previously set CUDA-related environment variables
+# jax[cuda12] brings its own CUDA libraries; the cuda module's would shadow them
 unset LD_LIBRARY_PATH
 unset XLA_FLAGS
 
-# Set correct CUDA environmental variables
-export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CUDA_HOME/lib64:$CUDA_HOME/extras/CUPTI/lib64:$LD_LIBRARY_PATH"
-export XLA_FLAGS="--xla_gpu_cuda_data_dir=$CUDA_HOME"
-
-# Print debug information
-echo "CUDA_HOME: $CUDA_HOME"
-echo "CUDA_VISIBLE_DEVICES: $CUDA_VISIBLE_DEVICES"
-echo "LD_LIBRARY_PATH: $LD_LIBRARY_PATH"
 nvidia-smi
+"$PYTHON" -c "import jax; d = jax.devices(); print('JAX', jax.__version__, d); assert d[0].platform == 'gpu', 'JAX found no GPU'" || exit 1
 
-python -c "import jax; print('JAX version:', jax.__version__); print('Available devices:', jax.devices()); print('Using GPU:', any(d.platform == 'gpu' for d in jax.devices()))"
-
-python3 /home/habjan.e/TNG/cluster_deprojection/conditional_diffusion_model/cond_diff_sampler.py
+"$PYTHON" -u /home/habjan.e/solar_challenge/solar_wind_pred/evaluation/mmp_evaluation.py \
+    --run mmp_v1 --split test

@@ -1,37 +1,34 @@
 #!/bin/bash
-#SBATCH --job-name=cond_diff_train
-#SBATCH --output=/home/habjan.e/TNG/Sandbox_notebooks/phase_space_recon/cond_diff_slurm_logs/cond_diff_%j.log
+#SBATCH --job-name=mmp_train
+#SBATCH --output=/scratch/habjan.e/solar_data/logs/%x_%j.log
 #SBATCH --time=8:00:00
-#SBATCH --mem=64G
+#SBATCH --mem=160G
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:a100:1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=16
 
-# Load CUDA module
-module load cuda/12.3.0
+# Train SolarWindMMP (model/run_mmp.py). The image cache (~65 GB) is loaded into
+# RAM, hence --mem; 14 loader threads assemble batches while the GPU trains.
+# train() stops itself after TrainConfig.max_runtime_hours (7.7 h), evaluates and
+# checkpoints to /scratch/habjan.e/solar_data/checkpoints/<run-name>_{latest,best}.
+# Logs to wandb project solar_wind_mmp by default (run `wandb login` once on a login
+# node beforehand); add --no-wandb to turn it off.
 
-# Activate the conda environment with JAX+CUDA support
 source ~/miniconda3/etc/profile.d/conda.sh
-conda activate cl_dyn
+conda activate solar_ws
+PYTHON="$CONDA_PREFIX/bin/python"
 
-# WandB login and settings
-wandb login
-export WANDB_DIR=/home/habjan.e/TNG/Sandbox_notebooks/phase_space_recon/cnnmlp_wandb/wandb
-
-# Unset any previously set CUDA-related environment variables
+# jax[cuda12] brings its own CUDA 12.9 libraries (pip nvidia-* wheels). Do NOT load
+# the cuda/12.3 module or put its lib64 on LD_LIBRARY_PATH: its older libnvJitLink
+# shadows the wheels' and cuSPARSE fails to load, so JAX silently falls back to CPU.
 unset LD_LIBRARY_PATH
 unset XLA_FLAGS
+export WANDB_DIR=/scratch/habjan.e/solar_data/wandb
+mkdir -p "$WANDB_DIR"
 
-# Set correct CUDA environmental variables
-export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CUDA_HOME/lib64:$CUDA_HOME/extras/CUPTI/lib64:$LD_LIBRARY_PATH"
-export XLA_FLAGS="--xla_gpu_cuda_data_dir=$CUDA_HOME"
-
-# Print debug information
-echo "CUDA_HOME: $CUDA_HOME"
-echo "CUDA_VISIBLE_DEVICES: $CUDA_VISIBLE_DEVICES"
-echo "LD_LIBRARY_PATH: $LD_LIBRARY_PATH"
 nvidia-smi
+# stop here rather than train for hours on CPU if JAX cannot see the GPU
+"$PYTHON" -c "import jax; d = jax.devices(); print('JAX', jax.__version__, d); assert d[0].platform == 'gpu', 'JAX found no GPU'" || exit 1
 
-python -c "import jax; print('JAX version:', jax.__version__); print('Available devices:', jax.devices()); print('Using GPU:', any(d.platform == 'gpu' for d in jax.devices()))"
-
-python3 /home/habjan.e/TNG/cluster_deprojection/conditional_diffusion_model/run_conditional_diffusion.py
+# -u: unbuffered, so progress lines reach the log as they are printed
+"$PYTHON" -u /home/habjan.e/solar_challenge/solar_wind_pred/model/run_mmp.py --run-name mmp_v2

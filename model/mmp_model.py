@@ -1,51 +1,47 @@
-"""Geometry-aware ACE-only solar-wind forecasting with MMP-style training.
+"""SolarWindMMP: geometry-aware solar-wind speed forecaster with Masked Modality Projection.
 
-Dependencies: numpy, jax, flax. Run: python solar_wind_mmp.py --smoke-test
-CPU fallback: XLA_FLAGS='--xla_cpu_experimental_ynn_fusion_type=' python solar_wind_mmp.py --smoke-test
-Layout follows mmp_model.py: configuration, encoders, attention, fusion, head.
-This is a model architecture and loss, not a downloader or a training pipeline.
+Architecture only. The input arrays are built by model/train_mmp.py (which
+documents them), and the loss, MMP modality dropout and training loop live there.
 MMP reference: https://arxiv.org/abs/2410.03010
 SDOML reference: https://arxiv.org/abs/1903.04538
 
-Input contract (all timestamps use observation time relative to issuance t0):
-  ace_1m / ace_5m: four dictionaries, one per HISTORY_WINDOWS_DAYS, containing
-    values, valid, age_minutes: (B,T,F); time_days: (B,T), always <= 0.
-    Values are transformed/standardized using TRAINING-ONLY statistics.
-    valid is per feature, after product/group status and fill-value checks.
-    age_minutes is time since that feature was last measured, not window index.
-    Pad with valid=False; supply at least one row even for empty windows.
-  context: (B,C), issuance-time/calendar/activity features available at inference.
-  last_speed_kms: (B,), last valid speed, or training-median fallback if absent.
-  connectivity: source_xyz (B,H,K,3), weight (B,H,K), emission_days (B,H,K).
-    Source coordinates are Carrington unit vectors; weights sum to one over K.
-    Compute only from information available at t0; NEVER future measured speed.
-  solar (training only): dictionaries 'hmi', 'aia', 'eve', or None at inference.
-    Images: patches (B,P,p,p,C), pixel_valid (same shape), xyz (B,P,3),
-      xy (B,P,2), time_days (B,P), on_surface (B,P), valid (B,P).
-      Each patch is one position at one historical time; P combines both axes.
-      xyz is the patch center in Carrington coordinates at observation time.
-      xy is projected position in solar-radius units; off-limb xyz is ignored.
-    EVE: values, valid (B,T,F), time_days (B,T).
-  solar_keep: (B,3), ordered HMI/AIA/EVE; False hides that modality from forecast.
-    Alignment targets still use valid solar observations, never masked features.
+Data flow:
+  ACE 1m / 5m / 1h history -> per-cadence series encoders -> ACE memory tokens
+      -> latent queries (ACEHistoryEncoder).
+  Solar inputs (training only), one encoder each (SolarTeacher):
+      AIA 171/193/211, AIA 4500 and HMI frames -> patch tokens on an 8x8 grid per
+      frame, each carrying the Carrington position of the pixels it covers ->
+      attention onto the sphere nodes within surface_radius_deg of them, so a
+      frame only informs the part of the Sun its instrument saw. Off-limb AIA
+      tokens and EVE's disk-integrated lines go to global slots.
+  For every modality a projection from the ACE latents predicts the same slots
+      (MissingModalityProjection). Where a modality is observed and kept, the
+      decoder sees the encoder's slots; otherwise it sees the projection.
+      alignment_loss pulls projections toward the (stop-gradient) encoder slots,
+      which is what lets the ACE-only model use what images taught it.
+  Sphere nodes are fused with local attention on the sphere (SphericalFusion).
+  Each of the 72 lead hours reads the sphere at the source longitudes that
+      plasma arriving at ACE would come from (ballistic mapping from ACE's
+      position at that hour for a set of speed hypotheses), the global slots,
+      and the ACE history with a 27-day recurrence bias (ForecastDecoder).
+  Output: hourly speed z-scores, as a residual on the last observed speed.
 
-All three solar encoders must be initialized using representative training
-inputs before applying the same parameters with solar=None. The demo does so.
-Image geometry, calibration, vector-basis rotation and ephemerides are upstream.
-Horizon H defaults to 4320; returned speed/quantiles have units km/s.
+Time inputs are days relative to the issue time t0 plus the solar-cycle phase;
+observer positions are (Carrington longitude deg, latitude deg, distance km).
 """
 from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence
-import argparse
 
-import numpy as np
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
 
 Array = jax.Array
 HISTORY_WINDOWS_DAYS = ((-8., 0.), (-35., -19.), (-62., -46.), (-89., -73.))
-MODALITIES = ('hmi', 'aia', 'eve')
+IMAGE_MODALITIES = ('aia', 'aia4500', 'hmi')
+SOLAR_MODALITIES = IMAGE_MODALITIES + ('eve',)   # order of solar_keep's columns
+ACE_CADENCES = (('1m', 1), ('5m', 5), ('1h', 60))
+RSUN_KM = 696000.
 
 
 @dataclass(frozen=True)
@@ -55,30 +51,28 @@ class SolarWindConfig:
     sphere_nodes: int = 192
     ace_latents: int = 64
     global_slots: int = 8
-    horizon_minutes: int = 4320
-    recent_patch_minutes: int = 30
-    older_patch_minutes: int = 240
+    horizon_hours: int = 72
+    recent_token_minutes: int = 30       # ACE/EVE pooling in the most recent window
+    older_token_minutes: int = 240       # ... and in the three older windows
     ace_layers: int = 2
     sphere_layers: int = 2
     local_neighbors: int = 12
+    image_token_pixels: int = 8          # each image token covers 8x8 of the 64x64 frame
     surface_radius_deg: float = 18.
     readout_width_deg: float = 25.
-    rotation_period_days: float = 27.2753
-    alignment_weight: float = 0.1
-    all_solar_drop_probability: float = 0.6
-    individual_drop_probability: float = 0.25
-    speed_residual_scale: float = 100.
-    loss_speed_scale: float = 100.
-    # Tune mesh resolution, attention widths and temporal compression on validation.
+    rotation_period_days: float = 27.2753   # synodic Carrington rotation
+    sidereal_period_days: float = 25.38
+    source_surface_rsun: float = 2.5
+    speed_hypotheses_kms: Sequence[float] = (300., 400., 500., 600., 700., 800.)
 
     def __post_init__(self):
         if self.dim % self.heads or self.dim < 8:
             raise ValueError('dim must be >= 8 and divisible by heads')
-        if min(self.sphere_nodes, self.ace_latents, self.global_slots,
-               self.horizon_minutes, self.recent_patch_minutes,
-               self.older_patch_minutes, self.local_neighbors) < 1:
-            raise ValueError('Node counts, lengths and pooling widths must be positive')
+        if 64 % self.image_token_pixels or self.image_token_pixels < 1:
+            raise ValueError('image_token_pixels must divide the 64-pixel frame')
 
+
+# --- small pieces ------------------------------------------------------------------
 
 class MLP(nn.Module):
     features: Sequence[int]
@@ -102,11 +96,23 @@ def sphere_grid(n: int) -> Array:
     return jnp.stack((r * jnp.cos(phi), r * jnp.sin(phi), z), -1)
 
 
-def time_features(days: Array, rotation_days: float = 27.2753) -> Array:
-    periods = jnp.array([1. / 24., 1., rotation_days, 365.25, 11. * 365.25])
+def lonlat_xyz(lon_deg, lat_deg):
+    lon, lat = jnp.deg2rad(lon_deg), jnp.deg2rad(lat_deg)
+    return jnp.stack((jnp.cos(lat) * jnp.cos(lon), jnp.cos(lat) * jnp.sin(lon), jnp.sin(lat)), -1)
+
+
+def observer_xyz(observer):
+    """(..., 3) (Carrington lon deg, lat deg, distance km) -> Carrington unit vector."""
+    return lonlat_xyz(observer[..., 0], observer[..., 1])
+
+
+def time_features(days: Array, cycle_phase: Array, rotation_days: float = 27.2753) -> Array:
+    """Relative time (days from t0) at hourly/daily/rotation/yearly periods, plus solar-cycle phase."""
+    periods = jnp.array([1. / 24., 1., rotation_days, 365.25])
     phase = 2. * jnp.pi * days[..., None] / periods
-    # The 11-year term is a weak feature, not a fixed physical cycle or ephemeris.
-    return jnp.concatenate((days[..., None] / 89., jnp.sin(phase), jnp.cos(phase)), -1)
+    cyc = 2. * jnp.pi * cycle_phase[..., None]
+    return jnp.concatenate((days[..., None] / 89., jnp.sin(phase), jnp.cos(phase),
+                            cycle_phase[..., None], jnp.sin(cyc), jnp.cos(cyc)), -1)
 
 
 def normalize_xyz(x):
@@ -115,8 +121,7 @@ def normalize_xyz(x):
 
 def masked_mean(x, mask, axis):
     mask = mask.astype(x.dtype)
-    return jnp.sum(jnp.where(mask, x, 0.), axis=axis) / jnp.maximum(
-        jnp.sum(mask, axis=axis), 1.)
+    return jnp.sum(jnp.where(mask, x, 0.), axis=axis) / jnp.maximum(jnp.sum(mask, axis=axis), 1.)
 
 
 class CrossAttention(nn.Module):
@@ -159,38 +164,41 @@ class AttentionBlock(nn.Module):
         return nn.LayerNorm()(h)
 
 
-class ACECadenceEncoder(nn.Module):
+# --- encoders ----------------------------------------------------------------------
+
+class SeriesEncoder(nn.Module):
+    """Four regular-cadence history windows -> pooled tokens (ACE cadences and EVE).
+
+    windows: four dicts with values/valid (B,T,F), time_days/cycle_phase (B,T),
+    observer (B,T,3) and optionally age_minutes (B,T,F; -1 = not yet seen).
+    """
     cfg: SolarWindConfig
     cadence_minutes: int
 
     @nn.compact
     def __call__(self, windows):
-        if len(windows) != 4:
-            raise ValueError('Supply exactly four separately padded history windows')
-        embed = MLP((self.cfg.dim, self.cfg.dim), name='joint_feature_mlp')
-        local = nn.Conv(self.cfg.dim, (5,), padding='SAME', name='local_temporal_conv')
-        positions = MLP((self.cfg.dim,), name='time_embedding')
-        window_embed = self.param('window_embedding', nn.initializers.normal(.02),
-                                  (4, self.cfg.dim))
+        cfg = self.cfg
+        embed = MLP((cfg.dim, cfg.dim), name='feature_mlp')
+        local = nn.Conv(cfg.dim, (5,), padding='SAME', name='local_temporal_conv')
+        positions = MLP((cfg.dim,), name='time_geometry_embedding')
+        window_embed = self.param('window_embedding', nn.initializers.normal(.02), (4, cfg.dim))
         tokens, validity, times = [], [], []
         for w, data in enumerate(windows):
-            x = data['values']
-            valid = data['valid'].astype(bool) & jnp.isfinite(x)
-            row_valid = valid.any(-1) & jnp.isfinite(data['time_days'])
-            row_valid &= data['time_days'] <= 0
-            lo, hi = HISTORY_WINDOWS_DAYS[w]
-            row_valid &= (data['time_days'] >= lo) & (data['time_days'] <= hi)
-            ages = jnp.nan_to_num(data['age_minutes'], nan=1e6, posinf=1e6)
-            features = jnp.concatenate((jnp.where(valid, x, 0.), valid.astype(x.dtype),
-                                       jnp.log1p(jnp.maximum(ages, 0.)) / 12.), -1)
-            h = embed(features)
+            valid = data['valid'].astype(bool)
+            x = jnp.where(valid, data['values'], 0.)
+            parts = [x, valid.astype(x.dtype)]
+            if 'age_minutes' in data:
+                age = data['age_minutes']
+                parts += [jnp.log1p(jnp.maximum(age, 0.)) / 12., (age < 0).astype(x.dtype)]
+            row_valid = valid.any(-1)
+            h = embed(jnp.concatenate(parts, -1))
             h = jnp.where(row_valid[..., None], h, 0.)
             h = h + nn.gelu(local(h))
-            t = jnp.nan_to_num(data['time_days'])
-            h += positions(time_features(t, self.cfg.rotation_period_days))
-            h += window_embed[w]
-            width = (self.cfg.recent_patch_minutes if w == 0
-                     else self.cfg.older_patch_minutes)
+            t = data['time_days']
+            geo = jnp.concatenate((time_features(t, data['cycle_phase'], cfg.rotation_period_days),
+                                   observer_xyz(data['observer'])), -1)
+            h = h + positions(geo) + window_embed[w]
+            width = cfg.recent_token_minutes if w == 0 else cfg.older_token_minutes
             p = max(1, width // self.cadence_minutes)
             b, length, d = h.shape
             pad = (-length) % p
@@ -207,89 +215,98 @@ class ACEHistoryEncoder(nn.Module):
     cfg: SolarWindConfig
 
     @nn.compact
-    def __call__(self, ace_1m, ace_5m, context):
-        a, am, at = ACECadenceEncoder(self.cfg, 1, name='one_minute')(ace_1m)
-        b, bm, bt = ACECadenceEncoder(self.cfg, 5, name='five_minute')(ace_5m)
-        cadence = self.param('cadence_embedding', nn.initializers.normal(.02),
-                             (2, self.cfg.dim))
-        memory = jnp.concatenate((a + cadence[0], b + cadence[1]), 1)
-        valid = jnp.concatenate((am, bm), 1)
-        time = jnp.concatenate((at, bt), 1)
-        seed = self.param('latent_queries', nn.initializers.normal(.02),
-                          (self.cfg.ace_latents, self.cfg.dim))
-        ctx = MLP((self.cfg.dim, self.cfg.dim))(context)
+    def __call__(self, ace, context):
+        cfg = self.cfg
+        cadence = self.param('cadence_embedding', nn.initializers.normal(.02), (len(ACE_CADENCES), cfg.dim))
+        memory, valid, time = [], [], []
+        for c, (name, minutes) in enumerate(ACE_CADENCES):
+            tok, m, t = SeriesEncoder(cfg, minutes, name=f'ace_{name}')(ace[name])
+            memory.append(tok + cadence[c])
+            valid.append(m)
+            time.append(t)
+        memory, valid, time = (jnp.concatenate(x, 1) for x in (memory, valid, time))
+        seed = self.param('latent_queries', nn.initializers.normal(.02), (cfg.ace_latents, cfg.dim))
+        ctx = MLP((cfg.dim, cfg.dim))(context)
         queries = jnp.broadcast_to(seed[None], (context.shape[0], *seed.shape)) + ctx[:, None]
-        h = AttentionBlock(self.cfg.dim, self.cfg.heads)(queries, memory, valid[:, None, :])
-        for i in range(self.cfg.ace_layers):
-            h = AttentionBlock(self.cfg.dim, self.cfg.heads, name=f'fusion_{i}')(h, h)
+        h = AttentionBlock(cfg.dim, cfg.heads)(queries, memory, valid[:, None, :])
+        for i in range(cfg.ace_layers):
+            h = AttentionBlock(cfg.dim, cfg.heads, name=f'fusion_{i}')(h, h)
         return h, memory, valid, time
 
 
-class PatchCNN(nn.Module):
-    """Small shared CNN over packed valid patches; no full-image zero background."""
-    dim: int
+class FrameEncoder(nn.Module):
+    """Image frames -> tokens on a (64/p)^2 grid per frame, with each token's geometry.
+
+    data: images/pixel_valid (B,F,64,64,C), xyz (B,F,64,64,3), xy (B,F,64,64,2),
+    on_surface (B,F,64,64), time_days/cycle_phase (B,F), observer (B,F,3), frame_valid (B,F).
+    """
+    cfg: SolarWindConfig
 
     @nn.compact
     def __call__(self, data):
-        x = data['patches']
-        m = data['pixel_valid'].astype(bool) & jnp.isfinite(x)
-        b, n, p, q, c = x.shape
-        x = jnp.concatenate((jnp.where(m, x, 0.), m.astype(x.dtype)), -1)
-        h = x.reshape(b * n, p, q, 2 * c)
-        pixel = m.any(-1).reshape(b * n, p, q, 1)
-        for i, width in enumerate((self.dim // 2, self.dim)):
-            h = nn.gelu(nn.Conv(width, (3, 3), padding='SAME', name=f'conv_{i}')(h))
-            h = jnp.where(pixel, h, 0.)
-        pooled = masked_mean(h, pixel, axis=(1, 2)).reshape(b, n, self.dim)
-        fraction = m.mean(axis=(2, 3, 4))[..., None]
-        geom = jnp.concatenate((jnp.nan_to_num(data['xyz']), jnp.nan_to_num(data['xy']),
-                               data['on_surface'][..., None].astype(x.dtype), fraction,
-                               time_features(jnp.nan_to_num(data['time_days']))), -1)
-        h = pooled + MLP((self.dim, self.dim))(geom)
-        valid = data['valid'].astype(bool) & m.any(axis=(2, 3, 4))
-        valid &= jnp.isfinite(data['time_days']) & (data['time_days'] <= 0.)
-        return h, valid
+        cfg, p = self.cfg, self.cfg.image_token_pixels
+        valid = data['pixel_valid'].astype(bool)
+        b, f, hgt, wid, c = valid.shape
+        g = hgt // p
+        x = jnp.concatenate((jnp.where(valid, data['images'], 0.), valid.astype(jnp.float32)), -1)
+        h = x.reshape(b * f, hgt, wid, 2 * c)
+        # Non-overlapping p x p patches, so each token sees exactly the pixels of its geometry block.
+        h = nn.gelu(nn.Conv(cfg.dim, (p, p), strides=(p, p), padding='VALID', name='patch_embed')(h))
+        h = nn.Dense(cfg.dim, name='token_proj')(h).reshape(b, f * g * g, cfg.dim)
+
+        def blocks(a):    # (B,F,64,64,...) -> (B,F*g*g,p*p,...)
+            a = a.reshape(b, f, g, p, g, p, *a.shape[4:])
+            a = jnp.moveaxis(a, 4, 3).reshape(b, f * g * g, p * p, *a.shape[6:])
+            return a
+
+        on = blocks(data['on_surface'].astype(jnp.float32))
+        on_frac = on.mean(2)
+        xyz = normalize_xyz((blocks(data['xyz']) * on[..., None]).sum(2))
+        xy = blocks(data['xy']).mean(2)
+        pixel_frac = blocks(valid.any(-1).astype(jnp.float32)).mean(2)
+        rep = lambda a: jnp.repeat(a, g * g, axis=1)
+        t, cyc = rep(data['time_days']), rep(data['cycle_phase'])
+        geo = jnp.concatenate((xyz, xy, on_frac[..., None], pixel_frac[..., None],
+                               time_features(t, cyc, cfg.rotation_period_days),
+                               observer_xyz(rep(data['observer']))), -1)
+        h = h + MLP((cfg.dim, cfg.dim), name='geometry')(geo)
+        token_valid = rep(data['frame_valid'].astype(bool)) & (pixel_frac > 0)
+        return h, token_valid, xyz, on_frac >= .5, t
 
 
 class SolarTeacher(nn.Module):
-    """Encode observed solar data into common sphere slots and global slots."""
+    """Encode one observed solar modality into its sphere-node and/or global slots."""
     cfg: SolarWindConfig
     kind: str
 
     @nn.compact
     def __call__(self, data, nodes):
-        # Subsample solar frames or chunk teacher encoding if patch history exceeds device memory.
-        d, g = self.cfg.dim, self.cfg.global_slots
-        b = data['time_days'].shape[0]
+        cfg = self.cfg
+        d, g = cfg.dim, cfg.global_slots
         if self.kind == 'eve':
-            valid = data['valid'].astype(bool) & jnp.isfinite(data['values'])
-            x = jnp.concatenate((jnp.where(valid, data['values'], 0.), valid.astype(jnp.float32),
-                                 time_features(jnp.nan_to_num(data['time_days']))), -1)
-            tok = MLP((d, d))(x)
-            tm = valid.any(-1) & jnp.isfinite(data['time_days']) & (data['time_days'] <= 0.)
+            tok, tm, t = SeriesEncoder(cfg, 1, name='eve_series')(data)
+            b = tok.shape[0]
             query = self.param('global_queries', nn.initializers.normal(.02), (g, d))
             query = jnp.broadcast_to(query[None], (b, g, d))
             mask = jnp.broadcast_to(tm[:, None], (b, g, tm.shape[1]))
         else:
-            tok, tm = PatchCNN(d)(data)
+            tok, tm, xyz, on, t = FrameEncoder(cfg, name='frames')(data)
+            b = tok.shape[0]
             query = MLP((d, d), name='position_query')(nodes)
             query = jnp.broadcast_to(query[None], (b, nodes.shape[0], d))
-            dot = jnp.einsum('nd,bpd->bnp', nodes, normalize_xyz(jnp.nan_to_num(data['xyz'])))
-            near = dot >= jnp.cos(jnp.deg2rad(self.cfg.surface_radius_deg))
-            mask = near & tm[:, None] & data['on_surface'][:, None].astype(bool)
+            near = jnp.einsum('nd,bpd->bnp', nodes, xyz) >= jnp.cos(jnp.deg2rad(cfg.surface_radius_deg))
+            mask = near & (tm & on)[:, None]
             if self.kind == 'aia':
                 glob = self.param('off_limb_queries', nn.initializers.normal(.02), (g, d))
                 query = jnp.concatenate((query, jnp.broadcast_to(glob[None], (b, g, d))), 1)
-                off = tm & ~data['on_surface'].astype(bool)
+                off = tm & ~on
                 mask = jnp.concatenate((mask, jnp.broadcast_to(off[:, None], (b, g, off.shape[1]))), 1)
-                # Replace the binary surface/off-limb split with ray geometry if available.
-        out = AttentionBlock(d, self.cfg.heads)(query, tok, mask)
-        support = mask.any(-1)
-        mean_time = masked_mean(jnp.nan_to_num(data['time_days'])[:, None, :], mask, axis=-1)
-        return out, support, mean_time
+        out = AttentionBlock(d, cfg.heads)(query, tok, mask)
+        return out, mask.any(-1), masked_mean(t[:, None, :], mask, axis=-1)
 
 
 class MissingModalityProjection(nn.Module):
+    """Predict a modality's slots from the ACE latents alone (the MMP projection)."""
     cfg: SolarWindConfig
     kind: str
 
@@ -309,29 +326,20 @@ class MissingModalityProjection(nn.Module):
         return AttentionBlock(d, self.cfg.heads)(query, ace)
 
 
-def sample_solar_keep(key, batch_size: int, cfg: SolarWindConfig):
-    """Always pass all-False at validation/test, regardless of solar availability."""
-    key_all, key_individual = jax.random.split(key)
-    all_drop = jax.random.bernoulli(key_all, cfg.all_solar_drop_probability, (batch_size, 1))
-    keep = ~jax.random.bernoulli(key_individual, cfg.individual_drop_probability, (batch_size, 3))
-    return keep & ~all_drop
-
-
 class SphericalFusion(nn.Module):
     cfg: SolarWindConfig
 
     @nn.compact
-    def __call__(self, hmi, aia, global_tokens, flags, ace, context, nodes):
+    def __call__(self, sphere_slots, flags, global_tokens, ace, context, nodes):
+        """sphere_slots: list of (B,N,d) per image modality; flags: (B,N,2*len(sphere_slots))."""
         n, d = self.cfg.sphere_nodes, self.cfg.dim
-        h = MLP((2 * d, d))(jnp.concatenate((hmi, aia[:, :n], flags), -1))
+        h = MLP((2 * d, d))(jnp.concatenate((*sphere_slots, flags), -1))
         h += MLP((d,), name='position')(nodes)[None]
         h += MLP((d,), name='context')(context)[:, None]
-        external = jnp.concatenate((global_tokens, ace), 1)
-        h = AttentionBlock(d, self.cfg.heads)(h, external)
+        h = AttentionBlock(d, self.cfg.heads)(h, jnp.concatenate((global_tokens, ace), 1))
         dot = jnp.clip(nodes @ nodes.T, -1., 1.)
         k = min(self.cfg.local_neighbors, n)
-        threshold = jnp.sort(dot, axis=-1)[:, -k]
-        neighbors = dot >= threshold[:, None]
+        neighbors = dot >= jnp.sort(dot, axis=-1)[:, -k][:, None]
         bias = jnp.broadcast_to((dot - 1.)[None] * 8., (h.shape[0], n, n))
         mask = jnp.broadcast_to(neighbors[None], (h.shape[0], n, n))
         for i in range(self.cfg.sphere_layers):
@@ -339,269 +347,109 @@ class SphericalFusion(nn.Module):
         return h
 
 
+def ballistic_sources(cfg: SolarWindConfig, observer, lead_days):
+    """Source-surface footpoints of plasma reaching ACE at each lead hour.
+
+    observer: (B,H,3) ACE (Carrington lon deg, lat deg, distance km) at each
+    target hour; lead_days: (B,H). For each speed hypothesis, plasma travelling
+    radially from source_surface_rsun left the Sun travel_days earlier, from a
+    Carrington longitude ahead of ACE's by the sidereal rotation in that time.
+    Returns source_xyz (B,H,K,3) and emission_days (B,H,K) relative to t0.
+    """
+    speed = jnp.asarray(cfg.speed_hypotheses_kms, jnp.float32)
+    distance = jnp.maximum(observer[..., 2] - cfg.source_surface_rsun * RSUN_KM, 1.)
+    travel_days = distance[..., None] / speed / 86400.
+    lon = observer[..., 0:1] + 360. * travel_days / cfg.sidereal_period_days
+    lat = jnp.broadcast_to(observer[..., 1:2], lon.shape)
+    return lonlat_xyz(lon, lat), lead_days[..., None] - travel_days
+
+
 class ForecastDecoder(nn.Module):
     cfg: SolarWindConfig
 
     @nn.compact
     def __call__(self, sphere, globals_, ace, history, history_valid, history_time,
-                 context, last_speed_kms, connectivity, nodes):
-        b, d, h = ace.shape[0], self.cfg.dim, self.cfg.horizon_minutes
-        lead = jnp.arange(1, h + 1, dtype=jnp.float32) / 1440.
-        source = normalize_xyz(connectivity['source_xyz'])
-        weights = jnp.maximum(connectivity['weight'], 0.)
-        weights = weights / jnp.maximum(weights.sum(-1, keepdims=True), 1e-9)
-        emission = connectivity['emission_days']
-        if source.shape[:2] != (b, h) or source.shape[-1] != 3:
-            raise ValueError('Connectivity must match batch size and forecast horizon')
-        geometry = jnp.concatenate(((source * weights[..., None]).sum(2),
-                                    (weights * emission).sum(-1, keepdims=True)), -1)
-        query = MLP((d, d), name='lead')(time_features(lead))[None]
+                 context, target_geometry, last_speed_z, nodes):
+        cfg, d = self.cfg, self.cfg.dim
+        lead = target_geometry['time_days']                       # (B,H) days after t0
+        source, emission = ballistic_sources(cfg, target_geometry['observer'], lead)
+        k = source.shape[2]
+        geometry = jnp.concatenate((source.mean(2), emission.mean(-1, keepdims=True),
+                                    observer_xyz(target_geometry['observer'])), -1)
+        query = MLP((d, d), name='lead')(time_features(lead, target_geometry['cycle_phase'],
+                                                       cfg.rotation_period_days))
         query = query + MLP((d, d), name='geometry')(geometry)
         query += MLP((d,), name='context')(context)[:, None]
         dot = jnp.einsum('bhkd,nd->bhkn', source, nodes)
-        width = jnp.deg2rad(self.cfg.readout_width_deg)
-        log_w = jnp.where(weights > 0, jnp.log(jnp.maximum(weights, 1e-30)), -1e30)
-        spatial_bias = jax.scipy.special.logsumexp(log_w[..., None] + (dot - 1.) / width**2, axis=2)
-        spatial = AttentionBlock(d, self.cfg.heads, name='solar_readout')(query, sphere, bias=spatial_bias)
-        global_read = AttentionBlock(d, self.cfg.heads, name='global_readout')(
+        width = jnp.deg2rad(cfg.readout_width_deg)
+        spatial_bias = jax.scipy.special.logsumexp((dot - 1.) / width ** 2, axis=2) - jnp.log(k)
+        spatial = AttentionBlock(d, cfg.heads, name='solar_readout')(query, sphere, bias=spatial_bias)
+        global_read = AttentionBlock(d, cfg.heads, name='global_readout')(
             query, jnp.concatenate((globals_, ace), 1))
-        # Recurrence bias selects past ACE arrivals; source-time uncertainty stays soft.
-        delays = jnp.array([0., 1., 2., 3.]) * self.cfg.rotation_period_days
-        expected = lead[:, None] - delays[None]
-        delta = history_time[:, None, None, :] - expected[None, :, :, None]
-        recurrence_bias = jax.scipy.special.logsumexp(-.5 * (delta / 4.)**2, axis=2)
-        recent_bias = history_time[:, None, :] / 4.
-        temporal_bias = jnp.logaddexp(recurrence_bias, recent_bias)
-        hist = AttentionBlock(d, self.cfg.heads, name='direct_ace_readout')(
+        # Recurrence bias: ACE history ~0, 1, 2, 3 rotations before each lead hour.
+        delays = jnp.array([0., 1., 2., 3.]) * cfg.rotation_period_days
+        expected = lead[..., None] - delays                        # (B,H,4)
+        delta = history_time[:, None, None, :] - expected[..., None]
+        recurrence_bias = jax.scipy.special.logsumexp(-.5 * (delta / 4.) ** 2, axis=2)
+        temporal_bias = jnp.logaddexp(recurrence_bias, history_time[:, None, :] / 4.)
+        hist = AttentionBlock(d, cfg.heads, name='direct_ace_readout')(
             query, history, history_valid[:, None, :], temporal_bias)
         z = MLP((2 * d, d))(jnp.concatenate((spatial, global_read, hist), -1))
         z = z + nn.gelu(nn.Conv(d, (5,), padding='SAME', name='forecast_temporal_conv')(z))
-        raw = MLP((d, 3), name='speed_mlp')(z)
-        base = jnp.maximum(last_speed_kms[:, None], 1.)
-        median = nn.softplus(base + self.cfg.speed_residual_scale * raw[..., 0])
-        lower = median * jax.nn.sigmoid(raw[..., 1])
-        upper = median + self.cfg.speed_residual_scale * nn.softplus(raw[..., 2])
-        return {'speed_kms': median, 'quantiles_kms': jnp.stack((lower, median, upper), -1)}
+        residual = MLP((d, 1), name='speed_mlp')(z)[..., 0]
+        return last_speed_z[:, None] + residual
 
 
 class SolarWindMMP(nn.Module):
     cfg: SolarWindConfig
 
     @nn.compact
-    def __call__(self, ace_1m, ace_5m, context, last_speed_kms, connectivity,
+    def __call__(self, ace: Mapping, issue: Mapping, target_geometry: Mapping,
                  solar: Optional[Mapping] = None, solar_keep: Optional[Array] = None):
-        """Pure forward pass; missing solar encoders are skipped at inference."""
+        """Forward pass.
+
+        ace: {'1m','5m','1h'} -> four history-window dicts each.
+        issue: t0_cycle_phase, last_speed_z, last_speed_valid, all (B,).
+        target_geometry: time_days, cycle_phase (B,H), observer (B,H,3) of the lead hours.
+        solar: optional {'aia','aia4500','hmi','eve'} (training only); solar_keep (B,4)
+            in SOLAR_MODALITIES order says which observed modalities the decoder may see.
+        Returns speed_z (B,H) and alignment_loss (scalar MSE between each projection and
+        its encoder's slots, over slots the encoder supports).
+        """
         cfg = self.cfg
-        b, n = context.shape[0], cfg.sphere_nodes
+        n = cfg.sphere_nodes
         nodes = sphere_grid(n)
-        ace, history, history_mask, history_time = ACEHistoryEncoder(cfg)(ace_1m, ace_5m, context)
+        phase = issue['t0_cycle_phase']
+        context = jnp.stack((phase, jnp.sin(2 * jnp.pi * phase), jnp.cos(2 * jnp.pi * phase),
+                             issue['last_speed_z'], issue['last_speed_valid'].astype(jnp.float32)), -1)
+        ace_latent, history, history_valid, history_time = ACEHistoryEncoder(cfg)(ace, context)
+        b = context.shape[0]
         if solar_keep is None:
-            solar_keep = jnp.zeros((b, 3), dtype=bool)
-        chosen, observed_flags, alignment = {}, {}, []
-        for i, kind in enumerate(MODALITIES):
-            predicted = MissingModalityProjection(cfg, kind, name=f'projection_{kind}')(ace, context, nodes)
-            selected = predicted
-            observed = jnp.zeros(predicted.shape[:2], dtype=bool)
+            solar_keep = jnp.zeros((b, len(SOLAR_MODALITIES)), bool)
+        chosen, flags, alignment = {}, {}, {}
+        for i, kind in enumerate(SOLAR_MODALITIES):
+            predicted = MissingModalityProjection(cfg, kind, name=f'projection_{kind}')(ace_latent, context, nodes)
+            observed = jnp.zeros(predicted.shape[:2], bool)
             mean_time = jnp.zeros(predicted.shape[:2])
+            selected = predicted
             if solar is not None and kind in solar:
                 teacher, supported, mean_time = SolarTeacher(cfg, kind, name=f'encoder_{kind}')(solar[kind], nodes)
-                observed = supported & solar_keep[:, i, None]
+                observed = supported & solar_keep[:, i, None].astype(bool)
                 selected = jnp.where(observed[..., None], teacher, predicted)
-                target = jax.lax.stop_gradient(teacher)
-                squared = jnp.mean((predicted - target)**2, -1)
-                align_mask = supported & ~solar_keep[:, i, None]
-                alignment.append(jnp.sum(jnp.where(align_mask, squared, 0.)) /
-                                 jnp.maximum(align_mask.sum(), 1))
+                squared = jnp.mean((predicted - jax.lax.stop_gradient(teacher)) ** 2, -1)
+                alignment[kind] = jnp.sum(jnp.where(supported, squared, 0.)) / jnp.maximum(supported.sum(), 1)
             chosen[kind] = selected
-            # Missing slots carry no teacher timestamps, preventing hidden-modality leakage.
+            # hidden or missing slots carry no teacher timestamp, so nothing leaks through
             age = jnp.where(observed, -mean_time / 89., 0.)
-            observed_flags[kind] = jnp.stack((observed.astype(jnp.float32), age), -1)
+            flags[kind] = jnp.stack((observed.astype(jnp.float32), age), -1)
         globals_ = jnp.concatenate((chosen['aia'][:, n:], chosen['eve']), 1)
-        global_flags = jnp.concatenate((observed_flags['aia'][:, n:], observed_flags['eve']), 1)
+        global_flags = jnp.concatenate((flags['aia'][:, n:], flags['eve']), 1)
         globals_ += MLP((cfg.dim,), name='global_provenance')(global_flags)
-        flags = jnp.concatenate((observed_flags['hmi'], observed_flags['aia'][:, :n]), -1)
-        sphere = SphericalFusion(cfg)(chosen['hmi'], chosen['aia'], globals_, flags, ace, context, nodes)
-        out = ForecastDecoder(cfg)(sphere, globals_, ace, history, history_mask, history_time,
-                                  context, last_speed_kms, connectivity, nodes)
-        out['alignment_loss'] = sum(alignment) / max(len(alignment), 1)
-        return out
-
-
-def forecast_loss(outputs, target_kms, target_valid, cfg: SolarWindConfig):
-    """Masked 0.1/0.5/0.9 pinball loss plus MMP alignment; never impute targets."""
-    valid = target_valid.astype(bool) & jnp.isfinite(target_kms)
-    target = jnp.where(valid, target_kms, 0.)
-    error = (target[..., None] - outputs['quantiles_kms']) / cfg.loss_speed_scale
-    levels = jnp.array([.1, .5, .9])
-    pinball = jnp.maximum(levels * error, (levels - 1.) * error)
-    forecast = jnp.sum(jnp.where(valid[..., None], pinball, 0.)) / jnp.maximum(3 * valid.sum(), 1)
-    alignment = outputs['alignment_loss']
-    return forecast + cfg.alignment_weight * alignment, {'forecast': forecast, 'alignment': alignment}
-
-
-def ballistic_connectivity(observer_carrington_xyz: Array, speed_candidates_kms: Array,
-                           distance_km: Array, horizon_minutes: int,
-                           weights: Optional[Array] = None):
-    """Approximate backmapping: observer (B,H,3), speeds (B,K), distance (B,H).
-
-    distance_km is radial distance from a chosen source surface to ACE.
-    Carrington longitude increases westward; use a consistent ephemeris convention.
-    This helper accepts an ACE-only preliminary forecast or fixed speed hypotheses.
-    """
-    # Replace constant-speed ballistic mapping with calibrated coronal connectivity if available.
-    omega = 2. * jnp.pi / 25.38  # Carrington sidereal rate, radians/day.
-    speed = jnp.maximum(speed_candidates_kms, 1.)
-    travel_days = distance_km[..., None] / speed[:, None, :] / 86400.
-    xyz = normalize_xyz(observer_carrington_xyz)
-    lon = jnp.arctan2(xyz[..., 1], xyz[..., 0])[..., None] + omega * travel_days
-    lat = jnp.arcsin(jnp.clip(xyz[..., 2], -1., 1.))[..., None]
-    lat = jnp.broadcast_to(lat, lon.shape)
-    source = jnp.stack((jnp.cos(lat) * jnp.cos(lon), jnp.cos(lat) * jnp.sin(lon), jnp.sin(lat)), -1)
-    if weights is None:
-        weights = jnp.ones_like(speed)
-    weights = jnp.maximum(weights, 0.)
-    weights /= jnp.maximum(weights.sum(-1, keepdims=True), 1e-9)
-    weights = jnp.broadcast_to(weights[:, None], travel_days.shape)
-    lead = jnp.arange(1, horizon_minutes + 1) / 1440.
-    return {'source_xyz': source, 'weight': weights, 'emission_days': lead[None, :, None] - travel_days}
-
-
-def pack_image_patches(images, pixel_valid, xyz, xy, on_surface, time_days,
-                       patch_size=16, disk_only=False):
-    """CPU preprocessing for ONE sample; excludes empty patches before CNN work.
-
-    images/mask: (T,H,W,C); xyz: (T,H,W,3); xy: (T,H,W,2);
-    on_surface: (T,H,W); time_days: (T,). Pad returned P across batch on host.
-    Set disk_only=True for HMI, False for AIA. Normalize before this function.
-    Supply calibrated coordinates for the resized image, not original FITS pixels.
-    """
-    images = np.asarray(images)
-    valid = np.asarray(pixel_valid, bool) & np.isfinite(images)
-    surface = np.asarray(on_surface, bool)
-    if disk_only:
-        valid = valid & surface[..., None]
-    nt, height, width, channels = images.shape
-    p = patch_size
-    if height % p or width % p:
-        raise ValueError('Pad image/geometry to a multiple of patch_size with invalid pixels')
-    result = {k: [] for k in ('patches', 'pixel_valid', 'xyz', 'xy', 'time_days', 'on_surface', 'valid')}
-    for t in range(nt):
-        if not np.isfinite(time_days[t]) or time_days[t] > 0:
-            continue
-        for iy in range(0, height, p):
-            for ix in range(0, width, p):
-                region = (t, slice(iy, iy+p), slice(ix, ix+p))
-                m = valid[region]
-                if not m.any():
-                    continue
-                pm = m.any(-1)
-                sm = pm & surface[region]
-                on = bool(sm.any())
-                loc = np.nan_to_num(np.asarray(xyz)[region][sm].mean(0)) if on else np.zeros(3)
-                loc = loc / max(np.linalg.norm(loc), 1e-6)
-                result['patches'].append(np.where(m, images[region], 0.))
-                result['pixel_valid'].append(m)
-                result['xyz'].append(loc)
-                result['xy'].append(np.nan_to_num(np.asarray(xy)[region][pm].mean(0)))
-                result['time_days'].append(time_days[t])
-                result['on_surface'].append(on)
-                result['valid'].append(True)
-                # Limb-straddling AIA patches use surface coordinates; reduce patch size if needed.
-    if not result['valid']:
-        return {'patches': np.zeros((1,p,p,channels), np.float32),
-                'pixel_valid': np.zeros((1,p,p,channels), bool), 'xyz': np.zeros((1,3), np.float32),
-                'xy': np.zeros((1,2), np.float32), 'time_days': np.zeros(1, np.float32),
-                'on_surface': np.zeros(1, bool), 'valid': np.zeros(1, bool)}
-    return {k: np.asarray(v, dtype=bool if k in ('pixel_valid','on_surface','valid') else np.float32)
-            for k, v in result.items()}
-
-
-def split_forecast(t0, solar_end, validation_end, archive_end):
-    """UTC datetime inputs; entire (t0,t0+72h] target must lie within one split."""
-    from datetime import timedelta
-    end = t0 + timedelta(hours=72)
-    if end <= solar_end:
-        return 'train'
-    if t0 >= solar_end and end <= validation_end:
-        return 'validation'
-    if t0 >= validation_end and end <= archive_end:
-        return 'test'
-    return None
-
-
-def smoke_test():
-    """Small synthetic initialization, missingness, leakage and gradient checks."""
-    cfg = SolarWindConfig(dim=16, heads=2, sphere_nodes=12, ace_latents=4,
-                          global_slots=2, horizon_minutes=8, ace_layers=1,
-                          sphere_layers=1, local_neighbors=4)
-    b = 1
-    def windows(features):
-        out = []
-        for lo, hi in HISTORY_WINDOWS_DAYS:
-            out.append({'values': jnp.ones((b, 6, features)),
-                        'valid': jnp.ones((b, 6, features), bool),
-                        'age_minutes': jnp.zeros((b, 6, features)),
-                        'time_days': jnp.linspace(lo, hi, 6)[None]})
-        return tuple(out)
-    one, five = windows(9), windows(10)
-    context = jnp.zeros((b, 5))
-    observer = jnp.broadcast_to(jnp.array([1.,0.,0.]), (b,cfg.horizon_minutes,3))
-    conn = ballistic_connectivity(observer, jnp.array([[350.,450.,600.]]),
-                                  jnp.full((b,cfg.horizon_minutes), 1.48e8), cfg.horizon_minutes)
-    def image(channels):
-        xyz = sphere_grid(cfg.sphere_nodes)[:3][None]
-        return {'patches': jnp.ones((b,3,4,4,channels)),
-                'pixel_valid': jnp.ones((b,3,4,4,channels),bool), 'xyz': xyz,
-                'xy': jnp.zeros((b,3,2)), 'time_days': jnp.array([[-1.,-27.,-54.]]),
-                'on_surface': jnp.array([[True,True,False]]), 'valid': jnp.ones((b,3),bool)}
-    solar = {'hmi': image(3), 'aia': image(4),
-             'eve': {'values': jnp.ones((b,3,6)), 'valid': jnp.ones((b,3,6),bool),
-                     'time_days': jnp.array([[-1.,-27.,-54.]])}}
-    model = SolarWindMMP(cfg)
-    args = (one, five, context, jnp.array([430.]), conn)
-    variables = model.init(jax.random.PRNGKey(0), *args, solar, jnp.ones((b,3),bool))
-    ace_only = model.apply(variables, *args)
-    masked = model.apply(variables, *args, solar, jnp.zeros((b,3),bool))
-    np.testing.assert_allclose(ace_only['speed_kms'], masked['speed_kms'], rtol=1e-6)
-    altered = jax.tree_util.tree_map(lambda x: x, solar)
-    altered['aia'] = dict(solar['aia'], patches=solar['aia']['patches'] * 100)
-    hidden = model.apply(variables, *args, altered, jnp.zeros((b,3),bool))
-    np.testing.assert_allclose(masked['speed_kms'], hidden['speed_kms'], rtol=1e-6)
-    empty = tuple(dict(w, values=jnp.full_like(w['values'], jnp.nan), valid=jnp.zeros_like(w['valid'])) for w in one)
-    missing = model.apply(variables, empty, five, context, jnp.array([430.]), conn)
-    assert np.isfinite(np.asarray(missing['quantiles_kms'])).all()
-    empty_five = tuple(dict(w, valid=jnp.zeros_like(w['valid'])) for w in five)
-    all_missing = model.apply(variables, empty, empty_five, context, jnp.array([430.]), conn)
-    assert np.isfinite(np.asarray(all_missing['quantiles_kms'])).all()
-    no_targets, _ = forecast_loss(ace_only, jnp.full((b,cfg.horizon_minutes),jnp.nan),
-                                  jnp.zeros((b,cfg.horizon_minutes),bool), cfg)
-    assert float(no_targets) == 0.
-    quantiles = np.asarray(ace_only['quantiles_kms'])
-    assert quantiles.shape == (b,cfg.horizon_minutes,3)
-    assert (np.diff(quantiles, axis=-1) >= 0).all()
-    def objective(params):
-        out = model.apply({'params': params}, *args, solar, jnp.ones((b,3),bool))
-        return forecast_loss(out, jnp.full((b,cfg.horizon_minutes),450.),
-                             jnp.ones((b,cfg.horizon_minutes),bool), cfg)[0]
-    loss, grad = jax.value_and_grad(objective)(variables['params'])
-    assert np.isfinite(float(loss))
-    assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree_util.tree_leaves(grad))
-    from dataclasses import replace
-    full_cfg = replace(cfg, horizon_minutes=4320)
-    full_observer = jnp.broadcast_to(jnp.array([1.,0.,0.]), (b,4320,3))
-    full_conn = ballistic_connectivity(full_observer, jnp.array([[350.,450.,600.]]),
-                                       jnp.full((b,4320),1.48e8), 4320)
-    full = SolarWindMMP(full_cfg).apply(variables, one, five, context, jnp.array([430.]), full_conn)
-    assert full['speed_kms'].shape == (b,4320)
-    assert np.isfinite(np.asarray(full['speed_kms'])).all()
-    print('Passed: 4320-minute output, ACE-only inference, hidden-input isolation, all-missing inputs/targets, quantiles, gradients.')
-
-
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--smoke-test', action='store_true')
-    args = parser.parse_args()
-    if args.smoke_test:
-        smoke_test()
-    else:
-        parser.print_help()
+        sphere_flags = jnp.concatenate([flags[k][:, :n] for k in IMAGE_MODALITIES], -1)
+        sphere = SphericalFusion(cfg)([chosen[k][:, :n] for k in IMAGE_MODALITIES], sphere_flags,
+                                      globals_, ace_latent, context, nodes)
+        speed_z = ForecastDecoder(cfg)(sphere, globals_, ace_latent, history, history_valid, history_time,
+                                       context, target_geometry, issue['last_speed_z'], nodes)
+        return {'speed_z': speed_z,
+                'alignment_loss': sum(alignment.values()) / max(len(alignment), 1),
+                'alignment_per_modality': alignment}
