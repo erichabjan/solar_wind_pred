@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=mmp_train
+#SBATCH --job-name=student_train
 #SBATCH --output=/scratch/habjan.e/solar_data/logs/%x_%j.log
 #SBATCH --time=8:00:00
 #SBATCH --mem=160G
@@ -7,12 +7,14 @@
 #SBATCH --gres=gpu:a100:1
 #SBATCH --cpus-per-task=16
 
-# Train SolarWindMMP (model/run_mmp.py). The image cache (~65 GB) is loaded into
-# RAM, hence --mem; 14 loader threads assemble batches while the GPU trains.
+# Train the student (model/run_student.py). The image cache (~65 GB) is loaded into
+# RAM, hence --mem; 8 loader threads assemble batches while the GPU trains.
 # train() stops itself after TrainConfig.max_runtime_hours (7.7 h), evaluates and
 # checkpoints to /scratch/habjan.e/solar_data/checkpoints/<run-name>_{latest,best}.
-# Logs to wandb project solar_wind_mmp by default (run `wandb login` once on a login
+# Logs to wandb project solar_wind_student by default (run `wandb login` once on a login
 # node beforehand); add --no-wandb to turn it off.
+
+set -euo pipefail
 
 source ~/miniconda3/etc/profile.d/conda.sh
 conda activate solar_ws
@@ -30,5 +32,7 @@ nvidia-smi
 # stop here rather than train for hours on CPU if JAX cannot see the GPU
 "$PYTHON" -c "import jax; d = jax.devices(); print('JAX', jax.__version__, d); assert d[0].platform == 'gpu', 'JAX found no GPU'" || exit 1
 
+: "${TEACHER_CHECKPOINT:?Set TEACHER_CHECKPOINT to a frozen teacher checkpoint prefix}"
+
 # -u: unbuffered, so progress lines reach the log as they are printed
-"$PYTHON" -u /home/habjan.e/solar_challenge/solar_wind_pred/model/run_mmp.py --run-name mmp_v2
+"$PYTHON" -u /home/habjan.e/solar_challenge/solar_wind_pred/model/run_student.py --teacher-checkpoint "$TEACHER_CHECKPOINT" --run-name student_v1 "$@"

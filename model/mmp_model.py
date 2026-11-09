@@ -1,7 +1,8 @@
 """SolarWindMMP: geometry-aware solar-wind speed forecaster with Masked Modality Projection.
 
-Architecture only. The input arrays are built by model/train_mmp.py (which
-documents them), and the loss, MMP modality dropout and training loop live there.
+Architecture only. The input arrays are built by dataset/data_loader.py (which
+documents them). Stage losses live in train_teacher.py and train_student.py;
+training infrastructure lives in training_utils.py.
 MMP reference: https://arxiv.org/abs/2410.03010
 SDOML reference: https://arxiv.org/abs/1903.04538
 
@@ -405,7 +406,8 @@ class SolarWindMMP(nn.Module):
 
     @nn.compact
     def __call__(self, ace: Mapping, issue: Mapping, target_geometry: Mapping,
-                 solar: Optional[Mapping] = None, solar_keep: Optional[Array] = None):
+                 solar: Optional[Mapping] = None, solar_keep: Optional[Array] = None,
+                 return_aux: bool = False):
         """Forward pass.
 
         ace: {'1m','5m','1h'} -> four history-window dicts each.
@@ -427,13 +429,17 @@ class SolarWindMMP(nn.Module):
         if solar_keep is None:
             solar_keep = jnp.zeros((b, len(SOLAR_MODALITIES)), bool)
         chosen, flags, alignment = {}, {}, {}
+        projected_slots, teacher_slots, support_masks = {}, {}, {}
         for i, kind in enumerate(SOLAR_MODALITIES):
             predicted = MissingModalityProjection(cfg, kind, name=f'projection_{kind}')(ace_latent, context, nodes)
+            projected_slots[kind] = predicted
             observed = jnp.zeros(predicted.shape[:2], bool)
             mean_time = jnp.zeros(predicted.shape[:2])
             selected = predicted
             if solar is not None and kind in solar:
                 teacher, supported, mean_time = SolarTeacher(cfg, kind, name=f'encoder_{kind}')(solar[kind], nodes)
+                teacher_slots[kind] = teacher
+                support_masks[kind] = supported
                 observed = supported & solar_keep[:, i, None].astype(bool)
                 selected = jnp.where(observed[..., None], teacher, predicted)
                 squared = jnp.mean((predicted - jax.lax.stop_gradient(teacher)) ** 2, -1)
@@ -450,6 +456,8 @@ class SolarWindMMP(nn.Module):
                                       globals_, ace_latent, context, nodes)
         speed_z = ForecastDecoder(cfg)(sphere, globals_, ace_latent, history, history_valid, history_time,
                                        context, target_geometry, issue['last_speed_z'], nodes)
-        return {'speed_z': speed_z,
+        auxiliary = ({'projected_slots': projected_slots, 'teacher_slots': teacher_slots,
+                      'support_masks': support_masks} if return_aux else {})
+        return {**auxiliary, 'speed_z': speed_z,
                 'alignment_loss': sum(alignment.values()) / max(len(alignment), 1),
                 'alignment_per_modality': alignment}

@@ -1,64 +1,15 @@
-"""
-Data loading and loss for the SolarWindMMP model (model/mmp_model.py).
-
-Reads the cache written by dataset/build_dataset.py and turns a forecast issue
-time t0 into every model input plus the 72-hour target:
-
-  ACE (inputs, every split): 1-min SWEPAM+MAG, 5-min EPAM+SIS and 1-h all four,
-      each cut into the four HISTORY_WINDOWS_DAYS on its own regular grid.
-  Solar (training only, 2010-2020): AIA 171/193/211 stacked per 6-min slot,
-      AIA 4500, HMI Bx/By/Bz stacked per 12-min slot, and EVE MEGS-A lines on a
-      1-min grid. Validation/test (2021+) have none, so they are ACE-only.
-  Target: hourly ACE SWEPAM bulk speed at t0+1h .. t0+72h (the scored product).
-
-Causality: an averaged ACE row stamped s covers [s, s + cadence), so it is used
-only if s + cadence <= t0. An image is used only if its time < t0. The target row
-stamped t0 + tau h is the competition's v(t0 + tau).
-
-Every observation carries
-  time_days    (t - t0) / 1 day, <= 0 for inputs
-  cycle_phase  position in its solar cycle, 0 at the cycle's start (SILSO
-               minimum) and 1 at its end; cycle 25's length is 11.03 yr
-               (Hathaway-type mean, 11.03 +/- 1.18 yr, doi:10.1029/2018SW002080)
-  observer     (Carrington longitude deg, Carrington latitude deg, Sun distance km)
-               of the spacecraft that took it: ACE for ACE rows and targets,
-               SDO (from the image header) for AIA/HMI, Earth for AIA 4500/EVE
-and image pixels also carry their Carrington unit vector (xyz, on-disk only),
-projected position in solar radii (xy) and an on-disk flag.
-
-Values are transformed (log10 for positive heavy-tailed quantities) and z-scored
-with the fixed constants in NORM. Invalid values are 0 with valid=False.
-
-Loss: competition_loss() is the competition's score (TIMSE_implementation.pdf)
-computed over a batch: per lead time, S = sqrt(RMSE * sqrt(TIMSE)), then the mean
-over the 72 leads. lead_time_scores() is the same metric for full validation runs.
-The training loss adds the MMP alignment term (each ACE-only projection vs the
-image/EVE encoder's slots).
-
-Training: train() runs the MMP schedule (solar modalities randomly hidden from
-the decoder, see sample_solar_keep), scores the ACE-only model and the three
-competition baselines on the validation split, and checkpoints the best model.
-model/run_mmp.py is the entry point.
-"""
-
+"""Shared observation cache loading and causal sample assembly. Dates are explicit per run."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import lru_cache
 import glob
 import os
-import pickle
 import time
 from typing import Dict, Iterator, Optional, Sequence, Tuple
 import warnings
-
 import numpy as np
-
 import jax
-import jax.numpy as jnp
-import optax
-from flax import serialization
-from flax.training import train_state
 
 CACHE_ROOT = "/scratch/habjan.e/solar_data/cache"
 HISTORY_WINDOWS_DAYS = ((-8., 0.), (-35., -19.), (-62., -46.), (-89., -73.))
@@ -72,11 +23,8 @@ def _unix(s):
 
 
 # --- splits -------------------------------------------------------------------
-# Train: every t0 whose whole 72-h target ends before SDOML does (2020-12-31),
-# which covers ACE back to 2000-08 with images only from 2010-05.
-# Validation / test: the post-SDOML ACE archive cut in two equal halves. A t0 is
-# in a split only if its 72-h target lies entirely inside that split; inputs may
-# reach back into the previous split (they are observations, not targets).
+# Historical normalization cutoff and archive boundaries. Training/validation
+# intervals are configured per run in LoaderConfig; the test interval is fixed.
 SPLIT_TRAIN_END = _unix("2021-01-01")
 ARCHIVE_END = _unix("2026-10-26")        # end of the downloaded ACE archive
 SPLIT_VAL_END = SPLIT_TRAIN_END + np.round((ARCHIVE_END - SPLIT_TRAIN_END) / 2 / DAY) * DAY  # 2023-11-28
@@ -450,6 +398,11 @@ class SolarWindArchive:
 class LoaderConfig:
     batch_size: int = 8
     seed: int = 0
+    train_start: str = "2010-05-01"
+    train_end: str = "2019-01-01"
+    val_start: str = "2019-01-01"
+    val_end: str = "2021-01-01"
+    eval_with_solar: bool = False
     # frames per history window (most recent first) for each image modality;
     # sampled at random without replacement in training, evenly spaced in evaluation
     image_frames: Dict[str, Tuple[int, int, int, int]] = field(default_factory=lambda: {
@@ -646,7 +599,14 @@ def issue_times(archive, split, cfg: LoaderConfig):
     """Candidate t0 (POSIX s, on the hour) for a split: hourly for training, every 6 h for
     val/test. The whole 72-h target lies in the split and has >= min_valid_targets valid
     hours, and the most recent 8 days hold at least one valid hourly speed."""
-    lo, hi = SPLITS[split]
+    if split == "train":
+        lo, hi = _unix(cfg.train_start), _unix(cfg.train_end)
+    elif split == "val":
+        lo, hi = _unix(cfg.val_start), _unix(cfg.val_end)
+    else:
+        lo, hi = SPLITS[split]
+    if lo >= hi:
+        raise ValueError(f"Invalid {split} date interval")
     n = len(archive.speed_kms)
     k0 = np.arange(n)
     t = archive.h_start + HOUR * k0
@@ -689,6 +649,8 @@ class Prefetcher:
 def train_batches(archive, cfg: LoaderConfig, start_batch=0) -> Iterator[dict]:
     """Endless training batches; batch i draws its t0s and frame subsets from rng(seed, i)."""
     times = issue_times(archive, "train", cfg)
+    if not len(times):
+        raise ValueError("No training issue times in configured date range")
 
     def make(i):
         rng = np.random.default_rng([cfg.seed, i])
@@ -700,280 +662,14 @@ def train_batches(archive, cfg: LoaderConfig, start_batch=0) -> Iterator[dict]:
 
 
 def eval_batches(archive, split, cfg: LoaderConfig, max_batches=None) -> Iterator[dict]:
-    """Every val/test issue time once, in time order, ACE-only (no solar inputs exist)."""
+    """Every val/test issue time once, in time order, with optional solar observations for teacher validation."""
     times = issue_times(archive, split, cfg)
     starts = list(range(0, len(times), cfg.batch_size))[:max_batches]
 
     def make(s):
         chunk = times[s:s + cfg.batch_size]
-        return collate([make_sample(archive, t0, cfg, None, False) for t0 in chunk])
+        return collate([make_sample(archive, t0, cfg, None, cfg.eval_with_solar) for t0 in chunk])
 
     return iter(Prefetcher(make, starts, cfg.workers, cfg.prefetch))
 
 
-# --- competition metric / loss -------------------------------------------------------
-
-def lead_time_scores(pred_kms, obs_kms, valid, eps=1e-6):
-    """Competition score per lead time (TIMSE_implementation.pdf, sections 5-8).
-
-    pred_kms, obs_kms, valid: (N, 72). For each lead, over the N forecasts with a
-    valid observation: RMSE; 101 empirical quantiles of the observations (linear
-    interpolation, numpy's default); TIMSE = sum_k (q_{k+1} - q_k) M_k / (v_max - v_min)
-    with M_k the MSE over observations >= q_k; S = sqrt(RMSE * sqrt(TIMSE)).
-    Quantiles depend only on observations (no gradient flows through them).
-    Returns per-lead arrays (72,) and the number of valid pairs per lead.
-    """
-    obs = jax.lax.stop_gradient(jnp.asarray(obs_kms, jnp.float32)).T     # (72, N)
-    pred = jnp.asarray(pred_kms, jnp.float32).T
-    valid = jnp.asarray(valid, bool).T
-    n = valid.sum(-1)
-    e2 = jnp.where(valid, (obs - pred) ** 2, 0.0)
-    rmse = jnp.sqrt(e2.sum(-1) / jnp.maximum(n, 1) + eps)
-    s = jnp.sort(jnp.where(valid, obs, jnp.inf), axis=-1)
-    pos = jnp.arange(101) / 100.0 * jnp.maximum(n - 1, 0)[:, None]        # (72, 101)
-    lo = jnp.floor(pos).astype(jnp.int32)
-    hi = jnp.minimum(lo + 1, jnp.maximum(n - 1, 0)[:, None])
-    s_lo = jnp.take_along_axis(s, lo, -1)
-    s_hi = jnp.take_along_axis(s, hi, -1)
-    q = jax.lax.stop_gradient(jnp.where(n[:, None] > 0, s_lo + (pos - lo) * (s_hi - s_lo), 0.0))
-    above = valid[:, None, :] & (obs[:, None, :] >= q[..., None])          # (72, 101, N)
-    m = (above * e2[:, None, :]).sum(-1) / jnp.maximum(above.sum(-1), 1)
-    width = q[:, 1:] - q[:, :-1]
-    span = q[:, -1] - q[:, 0]
-    timse = jnp.where(span > 0, (width * m[:, :-1]).sum(-1) / jnp.where(span > 0, span, 1.0), rmse ** 2)
-    trmse = jnp.sqrt(timse + eps)
-    score = jnp.sqrt(rmse * trmse)
-    return {"score": score, "rmse": rmse, "trmse": trmse, "n": n,
-            "bias": jnp.where(valid, pred - obs, 0.0).sum(-1) / jnp.maximum(n, 1)}
-
-
-def competition_loss(pred_kms, obs_kms, valid):
-    """Mean over lead times with >= 1 valid pair of the per-lead score (km/s). Leads
-    are weighted equally, as in the competition, whatever their valid counts."""
-    per = lead_time_scores(pred_kms, obs_kms, valid)
-    has = per["n"] > 0
-    loss = jnp.sum(jnp.where(has, per["score"], 0.0)) / jnp.maximum(has.sum(), 1)
-    return loss, per
-
-
-def score_summary(pred_kms, obs_kms, valid, persistence_kms):
-    """The competition's reported quantities over a full evaluation set (section 9).
-    Missing (non-finite) predictions are replaced by persistence, as the scorer does."""
-    pred = np.where(np.isfinite(pred_kms), pred_kms, persistence_kms)
-    per = jax.device_get(lead_time_scores(pred, obs_kms, valid, eps=0.0))
-    err = (pred - obs_kms)[valid]
-    has = per["n"] > 0        # every lead for a full split; a regime subset can leave a lead empty
-    mean = lambda a, sl=slice(None): float(a[sl][has[sl]].mean()) if has[sl].any() else float("nan")
-    return {"S_final": mean(per["score"]), "S_49_72": mean(per["score"], slice(48, None)),
-            "rmse_mean": mean(per["rmse"]), "trmse_mean": mean(per["trmse"]),
-            "bias_mean": float(err.mean()) if err.size else float("nan"), "n_pairs": int(valid.sum()),
-            "S_curve": np.where(has, per["score"], np.nan), "rmse_curve": np.where(has, per["rmse"], np.nan),
-            "trmse_curve": np.where(has, per["trmse"], np.nan), "n_curve": per["n"]}
-
-
-# --- training ---------------------------------------------------------------------
-
-@dataclass
-class TrainConfig:
-    num_steps: int = 100_000
-    peak_lr: float = 3e-4
-    warmup_steps: int = 2_000
-    end_lr_fraction: float = 0.05
-    weight_decay: float = 1e-4
-    grad_clip: float = 1.0
-    loss_scale_kms: float = 100.0          # the score (km/s) is divided by this so the loss is O(1)
-    alignment_weight: float = 0.1          # MMP: projection-to-encoder slot MSE
-    # MMP modality dropout in training: hide every solar modality from the decoder
-    # with this probability, otherwise hide each one independently with the second
-    all_solar_drop_probability: float = 0.6
-    individual_drop_probability: float = 0.25
-    eval_every: int = 2_000
-    eval_max_batches: Optional[int] = None  # None = the whole validation split
-    log_every: int = 50
-    seed: int = 0
-    checkpoint_dir: str = "/scratch/habjan.e/solar_data/checkpoints"
-    run_name: str = "mmp"
-    max_runtime_hours: float = 7.7          # stop, evaluate and checkpoint before the SLURM limit
-    wandb_project: Optional[str] = "solar_wind_mmp"   # None disables wandb
-    wandb_entity: str = "erichabjan-northeastern-university"
-
-
-def model_inputs(batch):
-    """The arrays SolarWindMMP takes, from a loader batch (targets and baselines stay behind)."""
-    inputs = {"ace": batch["ace"], "issue": batch["issue"],
-              "target_geometry": {k: batch["target"][k] for k in ("time_days", "cycle_phase", "observer")}}
-    if "solar" in batch:
-        inputs["solar"] = batch["solar"]
-    return inputs
-
-
-def sample_solar_keep(key, available, tcfg: TrainConfig):
-    """(B,4) which observed solar modalities the decoder may see this step (MMP masking).
-    Validation/test pass no solar inputs at all, so the decoder always uses projections there."""
-    key_all, key_each = jax.random.split(key)
-    b, m = available.shape
-    drop_all = jax.random.bernoulli(key_all, tcfg.all_solar_drop_probability, (b, 1))
-    keep = ~jax.random.bernoulli(key_each, tcfg.individual_drop_probability, (b, m))
-    return keep & ~drop_all & available
-
-
-def create_train_state(model, key, example_batch, tcfg: TrainConfig):
-    """Initialise with one training sample (with solar inputs, so every encoder gets parameters)."""
-    example = jax.tree_util.tree_map(lambda x: x[:1], model_inputs(example_batch))
-    keep = jnp.ones((1, example_batch["solar_available"].shape[1]), bool)
-    params = model.init(key, **example, solar_keep=keep)["params"]
-    schedule = optax.warmup_cosine_decay_schedule(
-        0.0, tcfg.peak_lr, tcfg.warmup_steps, tcfg.num_steps, tcfg.peak_lr * tcfg.end_lr_fraction)
-    tx = optax.chain(optax.clip_by_global_norm(tcfg.grad_clip),
-                     optax.adamw(schedule, weight_decay=tcfg.weight_decay))
-    return train_state.TrainState.create(apply_fn=model.apply, params=params, tx=tx), schedule
-
-
-def make_train_step(tcfg: TrainConfig):
-    def loss_fn(params, apply_fn, inputs, target_kms, valid, keep):
-        out = apply_fn({"params": params}, **inputs, solar_keep=keep)
-        score, _ = competition_loss(speed_to_kms(out["speed_z"]), target_kms, valid)
-        loss = score / tcfg.loss_scale_kms + tcfg.alignment_weight * out["alignment_loss"]
-        return loss, {"score_kms": score, "alignment": out["alignment_loss"],
-                      **{f"alignment_{k}": v for k, v in out["alignment_per_modality"].items()}}
-
-    @jax.jit
-    def train_step(state, inputs, target_kms, valid, available, key):
-        keep = sample_solar_keep(key, available, tcfg)
-        (loss, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(
-            state.params, state.apply_fn, inputs, target_kms, valid, keep)
-        state = state.apply_gradients(grads=grads)
-        return state, {**metrics, "loss": loss, "grad_norm": optax.global_norm(grads),
-                       "solar_kept_fraction": keep.mean()}
-
-    return train_step
-
-
-def make_predict(model):
-    @jax.jit
-    def predict(params, inputs):
-        return speed_to_kms(model.apply({"params": params}, **inputs)["speed_z"])
-    return predict
-
-
-def collect_predictions(params, predict, archive, split, loader_cfg: LoaderConfig, max_batches=None):
-    """Model (ACE-only) and baseline forecasts for every issue time of a split, in km/s.
-    Returns t0 (N,), and (N,72) model, observed, valid, persistence, recurrence_27d, climatology."""
-    out = {k: [] for k in ("t0", "model", "observed", "valid", "persistence", "recurrence_27d")}
-    for batch in eval_batches(archive, split, loader_cfg, max_batches):
-        out["t0"].append(batch["t0"])
-        out["model"].append(np.asarray(predict(params, model_inputs(batch))))
-        out["observed"].append(batch["target"]["speed_kms"])
-        out["valid"].append(batch["target"]["valid"])
-        out["persistence"].append(batch["baseline"]["persistence_kms"])
-        out["recurrence_27d"].append(batch["baseline"]["recurrence_kms"])
-    out = {k: np.concatenate(v) for k, v in out.items()}
-    out["climatology"] = np.full_like(out["observed"], NORM[NORM_TARGET_KEY][0])
-    return out
-
-
-BASELINES = ("persistence", "recurrence_27d", "climatology")
-
-
-def score_predictions(preds, mask=None):
-    """score_summary for the model and each baseline; mask (N,72) restricts the scored pairs."""
-    valid = preds["valid"] if mask is None else preds["valid"] & mask
-    return {name: score_summary(preds[name], preds["observed"], valid, preds["persistence"])
-            for name in ("model",) + BASELINES}
-
-
-def evaluate(params, predict, archive, split, loader_cfg: LoaderConfig, max_batches=None):
-    """Score the model (ACE-only) and the three baselines over a split's issue times."""
-    preds = collect_predictions(params, predict, archive, split, loader_cfg, max_batches)
-    return {**score_predictions(preds), "n_forecasts": len(preds["t0"])}
-
-
-def save_checkpoint(path, state, step, loader_cfg, tcfg, model_cfg, extra):
-    """TrainState as flax bytes plus a pickle of everything needed to rebuild and interpret it."""
-    tmp = path + ".tmp"
-    with open(tmp + ".msgpack", "wb") as f:
-        f.write(serialization.to_bytes(state))
-    with open(tmp + ".pkl", "wb") as f:
-        pickle.dump({"step": int(step), "norm": dict(NORM), "loader_cfg": asdict(loader_cfg),
-                     "train_cfg": asdict(tcfg), "model_cfg": asdict(model_cfg), **extra}, f)
-    os.replace(tmp + ".msgpack", path + ".msgpack")
-    os.replace(tmp + ".pkl", path + ".pkl")
-
-
-def _scalars(prefix, d):
-    return {f"{prefix}/{k}": float(v) for k, v in d.items() if np.ndim(v) == 0}
-
-
-def train(archive, model, loader_cfg: LoaderConfig, tcfg: TrainConfig):
-    """Train on the training split, scoring the validation split every eval_every steps.
-
-    Keeps <checkpoint_dir>/<run_name>_latest and _best (lowest validation S_final).
-    Returns the final TrainState and the history of evaluations.
-    """
-    os.makedirs(tcfg.checkpoint_dir, exist_ok=True)
-    prefix = os.path.join(tcfg.checkpoint_dir, tcfg.run_name)
-    stream = train_batches(archive, loader_cfg)
-    batch = next(stream)
-    key, init_key = jax.random.split(jax.random.PRNGKey(tcfg.seed))
-    state, schedule = create_train_state(model, init_key, batch, tcfg)
-    n_params = sum(x.size for x in jax.tree_util.tree_leaves(state.params))
-    print(f"model parameters: {n_params:,}; train issue times {len(issue_times(archive, 'train', loader_cfg)):,}, "
-          f"val {len(issue_times(archive, 'val', loader_cfg)):,}", flush=True)
-    run = None
-    if tcfg.wandb_project:
-        import wandb
-        run = wandb.init(entity=tcfg.wandb_entity, project=tcfg.wandb_project, name=tcfg.run_name,
-                         config={"train": asdict(tcfg), "loader": asdict(loader_cfg),
-                                 "model": asdict(model.cfg), "n_params": n_params})
-    train_step, predict = make_train_step(tcfg), make_predict(model)
-    best, history = np.inf, []
-    start = time.time()
-    wait = 0.0
-
-    def run_eval(step, reason):
-        nonlocal best
-        t = time.time()
-        ev = evaluate(state.params, predict, archive, "val", loader_cfg, tcfg.eval_max_batches)
-        history.append({"step": step, **ev})
-        m = ev["model"]
-        print(f"[eval step {step}] val S_final {m['S_final']:.2f} km/s (S49-72 {m['S_49_72']:.2f}, "
-              f"RMSE {m['rmse_mean']:.2f}, TRMSE {m['trmse_mean']:.2f}, bias {m['bias_mean']:+.2f}) | "
-              f"persistence {ev['persistence']['S_final']:.2f}, 27-d {ev['recurrence_27d']['S_final']:.2f}, "
-              f"climatology {ev['climatology']['S_final']:.2f} | {ev['n_forecasts']} forecasts, "
-              f"{time.time() - t:.0f}s", flush=True)
-        if run is not None:
-            run.log({**{k2: v2 for name in ("model", "persistence", "recurrence_27d", "climatology")
-                        for k2, v2 in _scalars(f"val_{name}", ev[name]).items()}}, step=step)
-        extra = {"history": history, "reason": reason, "wandb_run_id": None if run is None else run.id}
-        save_checkpoint(prefix + "_latest", state, step, loader_cfg, tcfg, model.cfg, extra)
-        if m["S_final"] < best:
-            best = m["S_final"]
-            save_checkpoint(prefix + "_best", state, step, loader_cfg, tcfg, model.cfg, extra)
-            print(f"  new best -> {prefix}_best.msgpack", flush=True)
-
-    for step in range(1, tcfg.num_steps + 1):
-        if step > 1:
-            t = time.time()
-            batch = next(stream)
-            wait += time.time() - t
-        key, step_key = jax.random.split(key)
-        state, metrics = train_step(state, model_inputs(batch), batch["target"]["speed_kms"],
-                                    batch["target"]["valid"], batch["solar_available"], step_key)
-        if step % tcfg.log_every == 0:
-            metrics = jax.device_get(metrics)
-            elapsed = time.time() - start
-            print(f"step {step} | loss {metrics['loss']:.4f} | score {metrics['score_kms']:.1f} km/s | "
-                  f"align {metrics['alignment']:.4f} | |g| {metrics['grad_norm']:.2f} | "
-                  f"lr {float(schedule(step)):.2e} | {elapsed / step:.2f} s/step "
-                  f"({wait / step:.2f} waiting for data) | {elapsed / 3600:.2f} h", flush=True)
-            if run is not None:
-                run.log({**_scalars("train", metrics), "train/lr": float(schedule(step))}, step=step)
-        out_of_time = time.time() - start > tcfg.max_runtime_hours * 3600
-        if step % tcfg.eval_every == 0 or step == tcfg.num_steps or out_of_time:
-            run_eval(step, "out_of_time" if out_of_time else "scheduled")
-        if out_of_time:
-            print(f"stopping at step {step}: {tcfg.max_runtime_hours} h runtime limit", flush=True)
-            break
-    if run is not None:
-        run.finish()
-    return state, history

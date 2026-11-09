@@ -23,4 +23,4 @@ nvidia-smi
 "$PYTHON" -c "import jax; d = jax.devices(); print('JAX', jax.__version__, d); assert d[0].platform == 'gpu', 'JAX found no GPU'" || exit 1
 
 "$PYTHON" -u /home/habjan.e/solar_challenge/solar_wind_pred/evaluation/mmp_evaluation.py \
-    --run mmp_v1 --split test
+    --run student_v1 --split test

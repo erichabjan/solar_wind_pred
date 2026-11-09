@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build the training cache that model/train_mmp.py reads.
+Build the training cache that dataset/data_loader.py reads.
 
 Reads the raw downloads under <root> (see sdoml_download.py / ace_download.py)
 and writes compact, time-sorted arrays under <root>/cache/:
@@ -13,13 +13,13 @@ and writes compact, time-sorted arrays under <root>/cache/:
   ace     -> cache/ace.npz   1-min SWEPAM+MAG, 5-min EPAM+SIS, 1-h all four, and
                              ACE's hourly position (GSE and Carrington)
   stats   -> prints the training-period mean/std of every transformed input,
-             rounded to 2 significant figures, for hard-coding in train_mmp.py
+             rounded to 2 significant figures, for hard-coding in data_loader.py
 
 Images keep their native cadence (AIA 6 min, HMI 12 min, AIA 4500 ~1 h) and are
 block-averaged 8x8 from 512x512 to 64x64. HMI averages only over on-disk
 sub-pixels (r <= R_SUN), so a limb pixel holds the mean of its on-disk part
 rather than a mix with the off-disk zeros. Frames are stored in physical units;
-the log10 / z-score transforms live in train_mmp.py with the hard-coded stats.
+the log10 / z-score transforms live in data_loader.py with the hard-coded stats.
 
 Conventions:
   time      float64 POSIX seconds, UTC. AIA T_OBS is UTC; HMI T_OBS is TAI and
@@ -177,7 +177,7 @@ def build_v2(root, product, year, threads):
         "crpix2": np.asarray(h["CRPIX2"], float),
         "cdelt": np.asarray(h["CDELT1"], float),
         # disk radius from RSUN_OBS rather than the R_SUN keyword (which is 0.1-0.25 px
-        # smaller), so it matches the photosphere train_mmp.pixel_geometry ray-traces
+        # smaller), so it matches the photosphere data_loader.pixel_geometry ray-traces
         "r_sun_px": np.asarray(h["RSUN_OBS"], float) / np.asarray(h["CDELT1"], float),
         "quality": np.asarray(h["QUALITY"], np.int64),
         "exptime": np.asarray(h["EXPTIME"], float) if "EXPTIME" in h else np.full(n, np.nan),
@@ -426,8 +426,8 @@ def sig2(x):
 
 def build_stats(root, frames_per_shard):
     """Mean/std of each transformed input over the training period, for hard-coding."""
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "model"))
-    import train_mmp as T
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
+    import data_loader as T
     rng = np.random.default_rng(0)
     stats = {}
     ace = np.load(os.path.join(root, "cache", "ace.npz"))
@@ -464,10 +464,10 @@ def build_stats(root, frames_per_shard):
         v = np.concatenate(vals)
         v = v[np.isfinite(v)]
         stats[product] = (v.mean(), v.std())
-    log("\n# paste into train_mmp.py NORM (mean, std of the transformed value; training period only)")
+    log("\n# paste into data_loader.py NORM (mean, std of the transformed value; training period only)")
     for k, (m, s) in stats.items():
         log(f"    {k!r}: ({sig2(m)}, {sig2(s)}),")
-    # target: raw hourly speed, which train_mmp z-scores on its own
+    # target: raw hourly speed, which data_loader z-scores on its own
     return stats
 
 

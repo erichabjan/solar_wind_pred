@@ -31,3 +31,6 @@ slurm_logs/
 # Local container test output and submission zips
 submission/local_tests/out/
 *.zip
+
+# Serialized training states
+*.msgpack

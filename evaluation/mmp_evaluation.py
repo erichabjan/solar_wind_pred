@@ -2,8 +2,8 @@
 """
 Score the best SolarWindMMP checkpoint on a held-out split.
 
-  mmp_evaluation.py --run mmp_v1                 test split (the default)
-  mmp_evaluation.py --run mmp_v1 --split val     validation split, for reference
+  mmp_evaluation.py --run student_v1                 test split (the default)
+  mmp_evaluation.py --run student_v1 --split val     validation split, for reference
 
 Only <checkpoint_dir>/<run>_best is ever evaluated: it was chosen on validation,
 so the test score stays an unbiased estimate as long as test is scored once per
@@ -11,7 +11,7 @@ committed model, not used to pick between models.
 
 The model runs ACE-only (there are no SDO data after 2020), exactly as it will
 in the competition. Scores follow the competition specification
-(TIMSE_implementation.pdf) via train_mmp.score_summary: per lead time RMSE,
+(TIMSE_implementation.pdf) via training_utils.score_summary: per lead time RMSE,
 TRMSE = sqrt(TIMSE) over 101 empirical percentiles of the verifying observations,
 S = sqrt(RMSE * TRMSE), and S_final = the mean of the 72 S values; missing
 predictions would be replaced by persistence. The three competition baselines
@@ -41,7 +41,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from flax import serialization
 
 from mmp_model import SolarWindConfig, SolarWindMMP
-import train_mmp as T
+import training_utils as T
 
 CHECKPOINT_DIR = "/scratch/habjan.e/solar_data/checkpoints"
 OUT_DIR = "/scratch/habjan.e/solar_data/evaluation"
@@ -52,7 +52,7 @@ def load_best(run, checkpoint_dir):
     """Model config, parameters and training metadata of <run>_best.
 
     The parameters come straight from the msgpack (no template is needed), and
-    the normalisation the model was trained with must match train_mmp.NORM.
+    the normalisation the model was trained with must match training_utils.NORM.
     """
     prefix = os.path.join(checkpoint_dir, f"{run}_best")
     with open(prefix + ".pkl", "rb") as f:
@@ -61,7 +61,7 @@ def load_best(run, checkpoint_dir):
         params = serialization.msgpack_restore(f.read())["params"]
     changed = sorted(k for k in set(meta["norm"]) | set(T.NORM) if meta["norm"].get(k) != T.NORM.get(k))
     if changed:
-        raise ValueError(f"train_mmp.NORM differs from the normalisation {run}_best was trained with "
+        raise ValueError(f"training_utils.NORM differs from the normalisation {run}_best was trained with "
                          f"for {len(changed)} inputs, e.g. {changed[:5]}")
     cfg = dict(meta["model_cfg"])
     cfg["speed_hypotheses_kms"] = tuple(cfg["speed_hypotheses_kms"])
@@ -82,7 +82,7 @@ def jsonable(x):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--run", default="mmp_v1")
+    p.add_argument("--run", default="student_v1")
     p.add_argument("--split", default="test", choices=("test", "val"))
     p.add_argument("--checkpoint-dir", default=CHECKPOINT_DIR)
     p.add_argument("--out", default=OUT_DIR)
@@ -95,9 +95,12 @@ def main():
     print(f"{a.run}_best: step {meta['step']}, validation S_final at that step {val_at_best}", flush=True)
 
     archive = T.SolarWindArchive(T.CACHE_ROOT, load_solar=False)     # ACE-only: no SDO after 2020
+    if meta.get("stage") != "student":
+        raise ValueError("This evaluator requires a student checkpoint")
     saved = meta["loader_cfg"]
     loader_cfg = T.LoaderConfig(batch_size=a.batch_size, seed=saved["seed"],
-                                min_valid_targets=saved["min_valid_targets"], workers=8, prefetch=8)
+                                min_valid_targets=saved["min_valid_targets"], workers=8, prefetch=8,
+                                val_start=saved["val_start"], val_end=saved["val_end"])
     predict = T.make_predict(SolarWindMMP(model_cfg))
     preds = T.collect_predictions(params, predict, archive, a.split, loader_cfg)
     t0 = preds["t0"]

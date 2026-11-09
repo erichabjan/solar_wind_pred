@@ -24,7 +24,7 @@
 #
 # Every output is written to a temp name and renamed, so a rerun of failed ids
 # (`--array=<ids>`) is safe. Once all tasks finish, compute the normalisation
-# constants and paste them into model/train_mmp.py NORM:
+# constants and paste them into dataset/data_loader.py NORM:
 #   $CONDA_PREFIX/bin/python dataset/build_dataset.py stats
 
 source ~/miniconda3/etc/profile.d/conda.sh
