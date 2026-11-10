@@ -33,4 +33,4 @@ nvidia-smi
 "$PYTHON" -c "import jax; d = jax.devices(); print('JAX', jax.__version__, d); assert d[0].platform == 'gpu', 'JAX found no GPU'" || exit 1
 
 # -u: unbuffered, so progress lines reach the log as they are printed
-"$PYTHON" -u /home/habjan.e/solar_challenge/solar_wind_pred/model/run_teacher.py --run-name teacher_v1 "$@"
+"$PYTHON" -u /home/habjan.e/solar_challenge/solar_wind_pred/model/run_teacher.py --run-name teacher_v2 "$@"

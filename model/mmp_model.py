@@ -47,8 +47,9 @@ RSUN_KM = 696000.
 
 @dataclass(frozen=True)
 class SolarWindConfig:
-    dim: int = 128
+    dim: int = 64
     heads: int = 4
+    dropout_rate: float = 0.1
     sphere_nodes: int = 192
     ace_latents: int = 64
     global_slots: int = 8
@@ -67,6 +68,8 @@ class SolarWindConfig:
     speed_hypotheses_kms: Sequence[float] = (300., 400., 500., 600., 700., 800.)
 
     def __post_init__(self):
+        if not 0. <= self.dropout_rate < 1.:
+            raise ValueError('dropout_rate must be in [0, 1)')
         if self.dim % self.heads or self.dim < 8:
             raise ValueError('dim must be >= 8 and divisible by heads')
         if 64 % self.image_token_pixels or self.image_token_pixels < 1:
@@ -157,11 +160,16 @@ class CrossAttention(nn.Module):
 class AttentionBlock(nn.Module):
     dim: int
     heads: int
+    dropout_rate: float = 0.1
 
     @nn.compact
-    def __call__(self, queries, memory, mask=None, bias=None):
-        h = queries + CrossAttention(self.dim, self.heads)(queries, memory, mask, bias)
-        h = h + MLP((2 * self.dim, self.dim))(nn.LayerNorm()(h))
+    def __call__(self, queries, memory, mask=None, bias=None, *, deterministic=True):
+        update = CrossAttention(self.dim, self.heads)(queries, memory, mask, bias)
+        h = queries + nn.Dropout(self.dropout_rate, name='attention_dropout')(
+            update, deterministic=deterministic)
+        update = MLP((2 * self.dim, self.dim))(nn.LayerNorm()(h))
+        h = h + nn.Dropout(self.dropout_rate, name='mlp_dropout')(
+            update, deterministic=deterministic)
         return nn.LayerNorm()(h)
 
 
@@ -216,7 +224,7 @@ class ACEHistoryEncoder(nn.Module):
     cfg: SolarWindConfig
 
     @nn.compact
-    def __call__(self, ace, context):
+    def __call__(self, ace, context, *, deterministic=True):
         cfg = self.cfg
         cadence = self.param('cadence_embedding', nn.initializers.normal(.02), (len(ACE_CADENCES), cfg.dim))
         memory, valid, time = [], [], []
@@ -229,9 +237,9 @@ class ACEHistoryEncoder(nn.Module):
         seed = self.param('latent_queries', nn.initializers.normal(.02), (cfg.ace_latents, cfg.dim))
         ctx = MLP((cfg.dim, cfg.dim))(context)
         queries = jnp.broadcast_to(seed[None], (context.shape[0], *seed.shape)) + ctx[:, None]
-        h = AttentionBlock(cfg.dim, cfg.heads)(queries, memory, valid[:, None, :])
+        h = AttentionBlock(cfg.dim, cfg.heads, cfg.dropout_rate)(queries, memory, valid[:, None, :], deterministic=deterministic)
         for i in range(cfg.ace_layers):
-            h = AttentionBlock(cfg.dim, cfg.heads, name=f'fusion_{i}')(h, h)
+            h = AttentionBlock(cfg.dim, cfg.heads, cfg.dropout_rate, name=f'fusion_{i}')(h, h, deterministic=deterministic)
         return h, memory, valid, time
 
 
@@ -240,6 +248,7 @@ class FrameEncoder(nn.Module):
 
     data: images/pixel_valid (B,F,64,64,C), xyz (B,F,64,64,3), xy (B,F,64,64,2),
     on_surface (B,F,64,64), time_days/cycle_phase (B,F), observer (B,F,3), frame_valid (B,F).
+    Prepared inputs replace xyz/xy/on_surface with token_geometry (B,F,(64/p)^2,6).
     """
     cfg: SolarWindConfig
 
@@ -260,10 +269,18 @@ class FrameEncoder(nn.Module):
             a = jnp.moveaxis(a, 4, 3).reshape(b, f * g * g, p * p, *a.shape[6:])
             return a
 
-        on = blocks(data['on_surface'].astype(jnp.float32))
-        on_frac = on.mean(2)
-        xyz = normalize_xyz((blocks(data['xyz']) * on[..., None]).sum(2))
-        xy = blocks(data['xy']).mean(2)
+        if 'token_geometry' in data:
+            # Offline reductions of the same per-pixel geometry; no learned features.
+            geo = data['token_geometry']
+            if geo.shape != (b, f, g * g, 6):
+                raise ValueError('Prepared token geometry does not match image_token_pixels')
+            geo = geo.reshape(b, f * g * g, 6)
+            xyz, xy, on_frac = geo[..., :3], geo[..., 3:5], geo[..., 5]
+        else:
+            on = blocks(data['on_surface'].astype(jnp.float32))
+            on_frac = on.mean(2)
+            xyz = normalize_xyz((blocks(data['xyz']) * on[..., None]).sum(2))
+            xy = blocks(data['xy']).mean(2)
         pixel_frac = blocks(valid.any(-1).astype(jnp.float32)).mean(2)
         rep = lambda a: jnp.repeat(a, g * g, axis=1)
         t, cyc = rep(data['time_days']), rep(data['cycle_phase'])
@@ -281,7 +298,7 @@ class SolarTeacher(nn.Module):
     kind: str
 
     @nn.compact
-    def __call__(self, data, nodes):
+    def __call__(self, data, nodes, *, deterministic=True):
         cfg = self.cfg
         d, g = cfg.dim, cfg.global_slots
         if self.kind == 'eve':
@@ -302,7 +319,7 @@ class SolarTeacher(nn.Module):
                 query = jnp.concatenate((query, jnp.broadcast_to(glob[None], (b, g, d))), 1)
                 off = tm & ~on
                 mask = jnp.concatenate((mask, jnp.broadcast_to(off[:, None], (b, g, off.shape[1]))), 1)
-        out = AttentionBlock(d, cfg.heads)(query, tok, mask)
+        out = AttentionBlock(d, cfg.heads, cfg.dropout_rate)(query, tok, mask, deterministic=deterministic)
         return out, mask.any(-1), masked_mean(t[:, None, :], mask, axis=-1)
 
 
@@ -312,7 +329,7 @@ class MissingModalityProjection(nn.Module):
     kind: str
 
     @nn.compact
-    def __call__(self, ace, context, nodes):
+    def __call__(self, ace, context, nodes, *, deterministic=True):
         d, g = self.cfg.dim, self.cfg.global_slots
         b = ace.shape[0]
         if self.kind == 'eve':
@@ -324,27 +341,27 @@ class MissingModalityProjection(nn.Module):
                 query = jnp.concatenate((query, global_query), 0)
         query = jnp.broadcast_to(query[None], (b, *query.shape))
         query += MLP((d, d), name='context')(context)[:, None]
-        return AttentionBlock(d, self.cfg.heads)(query, ace)
+        return AttentionBlock(d, self.cfg.heads, self.cfg.dropout_rate)(query, ace, deterministic=deterministic)
 
 
 class SphericalFusion(nn.Module):
     cfg: SolarWindConfig
 
     @nn.compact
-    def __call__(self, sphere_slots, flags, global_tokens, ace, context, nodes):
+    def __call__(self, sphere_slots, flags, global_tokens, ace, context, nodes, *, deterministic=True):
         """sphere_slots: list of (B,N,d) per image modality; flags: (B,N,2*len(sphere_slots))."""
         n, d = self.cfg.sphere_nodes, self.cfg.dim
         h = MLP((2 * d, d))(jnp.concatenate((*sphere_slots, flags), -1))
         h += MLP((d,), name='position')(nodes)[None]
         h += MLP((d,), name='context')(context)[:, None]
-        h = AttentionBlock(d, self.cfg.heads)(h, jnp.concatenate((global_tokens, ace), 1))
+        h = AttentionBlock(d, self.cfg.heads, self.cfg.dropout_rate)(h, jnp.concatenate((global_tokens, ace), 1), deterministic=deterministic)
         dot = jnp.clip(nodes @ nodes.T, -1., 1.)
         k = min(self.cfg.local_neighbors, n)
         neighbors = dot >= jnp.sort(dot, axis=-1)[:, -k][:, None]
         bias = jnp.broadcast_to((dot - 1.)[None] * 8., (h.shape[0], n, n))
         mask = jnp.broadcast_to(neighbors[None], (h.shape[0], n, n))
         for i in range(self.cfg.sphere_layers):
-            h = AttentionBlock(d, self.cfg.heads, name=f'sphere_graph_{i}')(h, h, mask, bias)
+            h = AttentionBlock(d, self.cfg.heads, self.cfg.dropout_rate, name=f'sphere_graph_{i}')(h, h, mask, bias, deterministic=deterministic)
         return h
 
 
@@ -370,7 +387,7 @@ class ForecastDecoder(nn.Module):
 
     @nn.compact
     def __call__(self, sphere, globals_, ace, history, history_valid, history_time,
-                 context, target_geometry, last_speed_z, nodes):
+                 context, target_geometry, last_speed_z, nodes, *, deterministic=True):
         cfg, d = self.cfg, self.cfg.dim
         lead = target_geometry['time_days']                       # (B,H) days after t0
         source, emission = ballistic_sources(cfg, target_geometry['observer'], lead)
@@ -384,17 +401,17 @@ class ForecastDecoder(nn.Module):
         dot = jnp.einsum('bhkd,nd->bhkn', source, nodes)
         width = jnp.deg2rad(cfg.readout_width_deg)
         spatial_bias = jax.scipy.special.logsumexp((dot - 1.) / width ** 2, axis=2) - jnp.log(k)
-        spatial = AttentionBlock(d, cfg.heads, name='solar_readout')(query, sphere, bias=spatial_bias)
-        global_read = AttentionBlock(d, cfg.heads, name='global_readout')(
-            query, jnp.concatenate((globals_, ace), 1))
+        spatial = AttentionBlock(d, cfg.heads, cfg.dropout_rate, name='solar_readout')(query, sphere, bias=spatial_bias, deterministic=deterministic)
+        global_read = AttentionBlock(d, cfg.heads, cfg.dropout_rate, name='global_readout')(
+            query, jnp.concatenate((globals_, ace), 1), deterministic=deterministic)
         # Recurrence bias: ACE history ~0, 1, 2, 3 rotations before each lead hour.
         delays = jnp.array([0., 1., 2., 3.]) * cfg.rotation_period_days
         expected = lead[..., None] - delays                        # (B,H,4)
         delta = history_time[:, None, None, :] - expected[..., None]
         recurrence_bias = jax.scipy.special.logsumexp(-.5 * (delta / 4.) ** 2, axis=2)
         temporal_bias = jnp.logaddexp(recurrence_bias, history_time[:, None, :] / 4.)
-        hist = AttentionBlock(d, cfg.heads, name='direct_ace_readout')(
-            query, history, history_valid[:, None, :], temporal_bias)
+        hist = AttentionBlock(d, cfg.heads, cfg.dropout_rate, name='direct_ace_readout')(
+            query, history, history_valid[:, None, :], temporal_bias, deterministic=deterministic)
         z = MLP((2 * d, d))(jnp.concatenate((spatial, global_read, hist), -1))
         z = z + nn.gelu(nn.Conv(d, (5,), padding='SAME', name='forecast_temporal_conv')(z))
         residual = MLP((d, 1), name='speed_mlp')(z)[..., 0]
@@ -407,7 +424,7 @@ class SolarWindMMP(nn.Module):
     @nn.compact
     def __call__(self, ace: Mapping, issue: Mapping, target_geometry: Mapping,
                  solar: Optional[Mapping] = None, solar_keep: Optional[Array] = None,
-                 return_aux: bool = False):
+                 return_aux: bool = False, deterministic: bool = True):
         """Forward pass.
 
         ace: {'1m','5m','1h'} -> four history-window dicts each.
@@ -424,20 +441,20 @@ class SolarWindMMP(nn.Module):
         phase = issue['t0_cycle_phase']
         context = jnp.stack((phase, jnp.sin(2 * jnp.pi * phase), jnp.cos(2 * jnp.pi * phase),
                              issue['last_speed_z'], issue['last_speed_valid'].astype(jnp.float32)), -1)
-        ace_latent, history, history_valid, history_time = ACEHistoryEncoder(cfg)(ace, context)
+        ace_latent, history, history_valid, history_time = ACEHistoryEncoder(cfg)(ace, context, deterministic=deterministic)
         b = context.shape[0]
         if solar_keep is None:
             solar_keep = jnp.zeros((b, len(SOLAR_MODALITIES)), bool)
         chosen, flags, alignment = {}, {}, {}
         projected_slots, teacher_slots, support_masks = {}, {}, {}
         for i, kind in enumerate(SOLAR_MODALITIES):
-            predicted = MissingModalityProjection(cfg, kind, name=f'projection_{kind}')(ace_latent, context, nodes)
+            predicted = MissingModalityProjection(cfg, kind, name=f'projection_{kind}')(ace_latent, context, nodes, deterministic=deterministic)
             projected_slots[kind] = predicted
             observed = jnp.zeros(predicted.shape[:2], bool)
             mean_time = jnp.zeros(predicted.shape[:2])
             selected = predicted
             if solar is not None and kind in solar:
-                teacher, supported, mean_time = SolarTeacher(cfg, kind, name=f'encoder_{kind}')(solar[kind], nodes)
+                teacher, supported, mean_time = SolarTeacher(cfg, kind, name=f'encoder_{kind}')(solar[kind], nodes, deterministic=deterministic)
                 teacher_slots[kind] = teacher
                 support_masks[kind] = supported
                 observed = supported & solar_keep[:, i, None].astype(bool)
@@ -453,9 +470,9 @@ class SolarWindMMP(nn.Module):
         globals_ += MLP((cfg.dim,), name='global_provenance')(global_flags)
         sphere_flags = jnp.concatenate([flags[k][:, :n] for k in IMAGE_MODALITIES], -1)
         sphere = SphericalFusion(cfg)([chosen[k][:, :n] for k in IMAGE_MODALITIES], sphere_flags,
-                                      globals_, ace_latent, context, nodes)
+                                      globals_, ace_latent, context, nodes, deterministic=deterministic)
         speed_z = ForecastDecoder(cfg)(sphere, globals_, ace_latent, history, history_valid, history_time,
-                                       context, target_geometry, issue['last_speed_z'], nodes)
+                                       context, target_geometry, issue['last_speed_z'], nodes, deterministic=deterministic)
         auxiliary = ({'projected_slots': projected_slots, 'teacher_slots': teacher_slots,
                       'support_masks': support_masks} if return_aux else {})
         return {**auxiliary, 'speed_z': speed_z,

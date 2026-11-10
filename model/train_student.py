@@ -16,7 +16,8 @@ def make_train_step(cfg, teacher, teacher_params):
         teacher_out = jax.tree_util.tree_map(jax.lax.stop_gradient, teacher_out)
         student_inputs = {k: inputs[k] for k in ('ace', 'issue', 'target_geometry')}
         def loss_fn(params):
-            student = state.apply_fn({'params': params}, **student_inputs, return_aux=True)
+            student = state.apply_fn({'params': params}, **student_inputs, return_aux=True,
+                                     deterministic=False, rngs={'dropout': key})
             score, _ = competition_loss(speed_to_kms(student['speed_z']), target_kms, valid)
             # Forecast guidance is meaningful only where the teacher has solar context.
             paired = available.any(-1)[:, None] & valid

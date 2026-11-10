@@ -334,9 +334,16 @@ class SlotIndex:
 
 
 class SolarWindArchive:
-    """All cached inputs and targets, held in CPU memory (or memory-mapped)."""
+    """All cached inputs and targets, held in CPU memory (or memory-mapped).
 
-    def __init__(self, root=CACHE_ROOT, in_memory_images=False, load_solar=True, load_workers=16):
+    prepared_images='auto' discovers <root>/preprocessed; None forces the raw
+    reference path, and a directory selects an explicit prepared cache. Invalid
+    or incomplete prepared caches fail rather than silently using stale data.
+    image_token_pixels must match the model and the prepared cache's patch size.
+    """
+
+    def __init__(self, root=CACHE_ROOT, in_memory_images=False, load_solar=True, load_workers=16,
+                 prepared_images="auto", image_token_pixels=8):
         ace = np.load(os.path.join(root, "ace.npz"))
         _ensure_norm([f"ace_{c}/{n}" for c in ("1m", "5m", "1h") for n in ace[f"names_{c}"]])
         self.ace = {}
@@ -355,6 +362,7 @@ class SolarWindArchive:
         self.pos_lat = ace["pos_crlt"]
         self.pos_r = ace["pos_r_km"]
         self.solar = load_solar
+        self.prepared_images = None
         if load_solar:
             eve = np.load(os.path.join(root, "eve.npz"))
             self.eve_names = [str(n) for n in eve["names"]]
@@ -364,14 +372,20 @@ class SolarWindArchive:
                         "z": np.stack([zscore(f"eve/{n}", eve["values"][:, j])
                                        for j, n in enumerate(self.eve_names)], 1).astype(np.float32),
                         "observer": np.stack((eve["crln"], eve["crlt"], eve["dsun_km"]), 1).astype(np.float32)}
-            products = [p for m in IMAGE_MODALITIES.values() for p in m.channels]
-            paths = [f.replace("_meta.npz", ".npy") for p in products for f in shard_metas(root, p)]
-            loaded = load_image_shards(paths, in_memory_images, load_workers)
-            self.stores, self.slots = {}, {}
-            for name, mod in IMAGE_MODALITIES.items():
-                stores = [ImageStore(root, p, loaded) for p in mod.channels]
-                self.stores[name] = stores
-                self.slots[name] = SlotIndex(stores, mod.slot_minutes)
+            prepared_dir = os.path.join(root, 'preprocessed') if prepared_images == 'auto' else prepared_images
+            if prepared_dir and (prepared_images != 'auto' or os.path.isdir(prepared_dir)):
+                from dataset.data_preprocessing import PreparedImages
+                self.prepared_images = PreparedImages(root, prepared_dir,
+                    in_memory=in_memory_images, workers=load_workers, patch_size=image_token_pixels)
+            else:
+                products = [p for m in IMAGE_MODALITIES.values() for p in m.channels]
+                paths = [f.replace("_meta.npz", ".npy") for p in products for f in shard_metas(root, p)]
+                loaded = load_image_shards(paths, in_memory_images, load_workers)
+                self.stores, self.slots = {}, {}
+                for name, mod in IMAGE_MODALITIES.items():
+                    stores = [ImageStore(root, p, loaded) for p in mod.channels]
+                    self.stores[name] = stores
+                    self.slots[name] = SlotIndex(stores, mod.slot_minutes)
 
     # ACE position (hourly, Carrington) at arbitrary times. Outside the position grid
     # (window rows before 2000-08, which hold no ACE data anyway) the nearest position
@@ -473,6 +487,8 @@ def _choose_frames(t, t0, budgets, rng):
 
 
 def image_input(archive, name, t0, budgets, rng):
+    if getattr(archive, 'prepared_images', None) is not None:
+        return archive.prepared_images.sample(name, t0, budgets, rng)
     mod = IMAGE_MODALITIES[name]
     slots, stores = archive.slots[name], archive.stores[name]
     pick = _choose_frames(slots.t, t0, budgets, rng)

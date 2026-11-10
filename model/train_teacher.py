@@ -9,7 +9,8 @@ def make_train_step(cfg, teacher=None, teacher_params=None):
     @jax.jit
     def step(state, inputs, target_kms, valid, available, key):
         def loss_fn(params):
-            out = state.apply_fn({'params': params}, **inputs, solar_keep=available)
+            out = state.apply_fn({'params': params}, **inputs, solar_keep=available,
+                                 deterministic=False, rngs={'dropout': key})
             score, _ = competition_loss(speed_to_kms(out['speed_z']), target_kms, valid)
             loss = score / cfg.loss_scale_kms + cfg.alignment_weight * out['alignment_loss']
             return loss, {'score_kms': score, 'alignment': out['alignment_loss']}
