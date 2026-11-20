@@ -32,7 +32,7 @@ Conventions:
             these from each image's FITS header (SDO's own position). v1 4500 and
             EVE have no headers, so the observer is Earth from SunPy (SDO sits in
             geosynchronous orbit, <0.02 deg from Earth as seen from the Sun).
-  ACE mask  a value is kept when its instrument status S <= 1 and it is not a
+  ACE mask  a value is kept when its instrument status S == 0 and it is not a
             fill value (and, for quantities that are log-transformed, > 0).
             S = 1 hourly rows are partial-hour averages that agree with the 1-min
             data; S >= 2 is bad or missing per the file headers.
@@ -299,14 +299,14 @@ def ace_time(a):
 
 def mask_swepam(a):
     s, dens, speed, temp = a[:, 6], a[:, 7], a[:, 8], a[:, 9]
-    good = s <= 1
+    good = s == 0
     return np.stack([np.where(good & (dens > 0), dens, np.nan),
                      np.where(good & (speed > 0), speed, np.nan),
                      np.where(good & (temp > 0), temp, np.nan)], 1)
 
 
 def mask_mag(a):
-    good = (a[:, 6] <= 1)[:, None] & (a[:, 7:11] > -999)
+    good = (a[:, 6] == 0)[:, None] & (a[:, 7:11] > -999)
     bt = a[:, 10:11]
     out = np.where(good, a[:, 7:11], np.nan)
     out[:, 3:4] = np.where(good[:, 3:4] & (bt > 0), bt, np.nan)
@@ -314,16 +314,16 @@ def mask_mag(a):
 
 
 def mask_epam(a):
-    e_ok = (a[:, 6] <= 1)[:, None] & (a[:, 7:9] > 0)
-    p_ok = (a[:, 9] <= 1)[:, None] & (a[:, 10:15] > 0)
-    anis = np.where((a[:, 9] <= 1) & (a[:, 15] >= 0), a[:, 15], np.nan)
+    e_ok = (a[:, 6] == 0)[:, None] & (a[:, 7:9] > 0)
+    p_ok = (a[:, 9] == 0)[:, None] & (a[:, 10:15] > 0)
+    anis = np.where((a[:, 9] == 0) & (a[:, 15] >= 0), a[:, 15], np.nan)
     return np.concatenate([np.where(e_ok, a[:, 7:9], np.nan), np.where(p_ok, a[:, 10:15], np.nan),
                            anis[:, None]], 1)
 
 
 def mask_sis(a):
-    return np.stack([np.where((a[:, 6] <= 1) & (a[:, 7] > 0), a[:, 7], np.nan),
-                     np.where((a[:, 8] <= 1) & (a[:, 9] > 0), a[:, 9], np.nan)], 1)
+    return np.stack([np.where((a[:, 6] == 0) & (a[:, 7] > 0), a[:, 7], np.nan),
+                     np.where((a[:, 8] == 0) & (a[:, 9] > 0), a[:, 9], np.nan)], 1)
 
 
 ACE_PRODUCTS = {  # name -> (columns in file, masking function)
@@ -331,7 +331,7 @@ ACE_PRODUCTS = {  # name -> (columns in file, masking function)
 }
 
 
-def ace_grid(files, product, start, cadence, n, threads):
+def ace_grid(files, product, start, cadence, n, threads, *, swepam_status=None):
     """Place every file's masked rows onto a regular grid; duplicates keep the first file's row."""
     ncol, fn = ACE_PRODUCTS[product]
     with ThreadPoolExecutor(threads) as pool:
@@ -344,10 +344,56 @@ def ace_grid(files, product, start, cadence, n, threads):
     v = fn(a[first])
     out = np.full((n, v.shape[1]), np.nan, np.float32)
     out[k] = v
+    if swepam_status is not None:
+        swepam_status[k] = a[first, 6]
     return out
 
 
-def ace_position(root, grid):
+def position_source_points(root):
+    """Return un-interpolated GSE points and known file issue times in UTC seconds."""
+    from datetime import datetime, timezone
+
+    cal = np.loadtxt(os.path.join(root, "ace", "position", "ACE_GSE_position.txt"), skiprows=1, ndmin=2)
+    t_cal = unix(np.array([np.datetime64(f"{int(y)}-01-01") for y in cal[:, 0]])) \
+        + (cal[:, 1] - 1) * 86400 + cal[:, 2]
+    good = np.isfinite(cal[:, 3:6]).all(axis=1)
+    # The Caltech table provides observation epochs but no publication timestamps.
+    t_cal, order = np.unique(t_cal[good], return_index=True)
+    result = {
+        "pos_caltech_time": t_cal,
+        "pos_caltech_gse_km": cal[good, 3:6][order],
+        "pos_caltech_issued": np.full(len(t_cal), np.nan),
+    }
+
+    files = sorted(glob.glob(os.path.join(root, "ace", "monthly", "*_ace_loc_1h.txt")))
+    times, positions, issues = [], [], []
+    for path in files:
+        rows = read_ace(path, 9)
+        xyz = rows[:, 6:9]
+        good = ((xyz[:, 0] >= 0) & (xyz[:, 0] <= 300)
+                & (np.abs(xyz[:, 1:]) <= 200).all(axis=1))
+        issued = np.nan
+        with open(path) as handle:
+            for line in handle:
+                if line.startswith(":Issued:"):
+                    try:
+                        date = datetime.strptime(line.split(":", 2)[2].strip(), "%Y %b %d %H%M UT")
+                    except ValueError:
+                        break
+                    issued = date.replace(tzinfo=timezone.utc).timestamp()
+                    break
+                if line[:2] in ("19", "20"):
+                    break
+        times.append(ace_time(rows[good]))
+        positions.append(xyz[good] * RE_KM)
+        issues.append(np.full(good.sum(), issued))
+    result["pos_noaa_time"] = np.concatenate(times) if times else np.empty(0)
+    result["pos_noaa_gse_km"] = np.concatenate(positions) if positions else np.empty((0, 3))
+    result["pos_noaa_issued"] = np.concatenate(issues) if issues else np.empty(0)
+    return result
+
+
+def ace_position(points, grid):
     """ACE hourly position: GSE km (Caltech daily file, cubic-interpolated; NOAA's
     predicted loc_1h beyond it) and the same point in heliographic Carrington."""
     from scipy.interpolate import CubicSpline
@@ -355,19 +401,15 @@ def ace_position(root, grid):
     from astropy.coordinates import SkyCoord
     from astropy.time import Time
     from sunpy.coordinates import frames
-    cal = np.loadtxt(os.path.join(root, "ace", "position", "ACE_GSE_position.txt"), skiprows=1)
-    t_cal = unix(np.array([np.datetime64(f"{int(y)}-01-01") for y in cal[:, 0]])) \
-        + (cal[:, 1] - 1) * 86400 + cal[:, 2]
-    order = np.unique(t_cal, return_index=True)[1]
-    t_cal, xyz_cal = t_cal[order], cal[order, 3:6]
+    t_cal = points["pos_caltech_time"]
+    xyz_cal = points["pos_caltech_gse_km"]
     gse = np.full((len(grid), 3), np.nan)
     inside = (grid >= t_cal[0]) & (grid <= t_cal[-1])
     gse[inside] = CubicSpline(t_cal, xyz_cal)(grid[inside])
-    loc = np.concatenate([read_ace(f, 9) for f in sorted(glob.glob(os.path.join(root, "ace", "monthly", "*_ace_loc_1h.txt")))])
-    k = np.round((ace_time(loc) - grid[0]) / 3600).astype(np.int64)
-    ok = (k >= 0) & (k < len(grid)) & (np.abs(loc[:, 6:9]) < 1e4).all(1)
+    k = np.round((points["pos_noaa_time"] - grid[0]) / 3600).astype(np.int64)
+    ok = (k >= 0) & (k < len(grid))
     fill = np.full((len(grid), 3), np.nan)
-    fill[k[ok]] = loc[ok, 6:9] * RE_KM
+    fill[k[ok]] = points["pos_noaa_gse_km"][ok]
     from_noaa = ~inside & np.isfinite(fill).all(1)
     gse[from_noaa] = fill[from_noaa]
     good = np.isfinite(gse).all(1)
@@ -395,18 +437,26 @@ def build_ace(root, threads):
         t0 = unix(np.datetime64(start))
         n = int((end - t0) // cadence)
         cols = []
+        if name == "1h":
+            out["swepam_status_1h"] = np.full(n, np.nan, np.float32)
         for p in prods:
             suffix = {"1m": "1m", "5m": "5m", "1h": "1h"}[name]
             pattern = (os.path.join(daily, "*", f"*_ace_{p}_{suffix}.txt") if src == "daily"
                        else os.path.join(monthly, f"*_ace_{p}_{suffix}.txt"))
-            cols.append(ace_grid(sorted(glob.glob(pattern)), p, t0, cadence, n, threads))
+            status = out["swepam_status_1h"] if name == "1h" and p == "swepam" else None
+            cols.append(ace_grid(sorted(glob.glob(pattern)), p, t0, cadence, n, threads,
+                                 swepam_status=status))
         out[f"ace_{name}"] = np.concatenate(cols, 1)
         out[f"ace_{name}_start"] = t0
         out[f"ace_{name}_cadence"] = cadence
         log(f"ACE {name}: {n} rows from {start}, valid fraction per column "
             f"{np.round(np.isfinite(out[f'ace_{name}']).mean(0), 3).tolist()}")
     grid = out["ace_1h_start"] + 3600.0 * np.arange(len(out["ace_1h"]))
-    out["pos_gse_km"], lon, lat, r = ace_position(root, grid)
+    out.update(position_source_points(root))
+    out["ace_accepted_status"] = np.int8(0)
+    # Retrospective geometry for existing consumers. Forecast preprocessing
+    # must use the source points and apply the issue-time availability cutoff.
+    out["pos_gse_km"], lon, lat, r = ace_position(out, grid)
     out["pos_crln_unwrapped"] = np.rad2deg(np.unwrap(np.deg2rad(np.where(np.isfinite(lon), lon, 0))))
     out["pos_crln_unwrapped"][~np.isfinite(lon)] = np.nan
     out["pos_crlt"], out["pos_r_km"] = lat, r

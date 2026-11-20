@@ -33,5 +33,5 @@ conda activate solar_ws
 # env in PATH, so a bare python3 may not be solar_ws.
 PYTHON="$CONDA_PREFIX/bin/python"
 
-"$PYTHON" /home/habjan.e/solar_challenge/solar_wind_pred/dataset/build_dataset.py \
+"$PYTHON" /home/habjan.e/solar_challenge/solar_wind_pred/data_preprocessing/build_dataset.py \
     task --id "$SLURM_ARRAY_TASK_ID" --threads 4

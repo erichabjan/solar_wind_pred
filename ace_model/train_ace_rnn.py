@@ -159,6 +159,8 @@ def load_datasets(cfg, normalization=None):
     identity = source_identity(path)
     data = {"ace": {}, "normalization": {}, "source": identity}
     with np.load(path, allow_pickle=False) as archive:
+        if "swepam_status_1h" not in archive:
+            raise ValueError("ACE cache lacks hourly SWEPAM status. Rebuild it with build_dataset.py ace.")
         for cad in CADENCES:
             raw = archive[f"ace_{cad}"]
             names = [str(n) for n in archive[f"names_{cad}"]]
@@ -168,6 +170,10 @@ def load_datasets(cfg, normalization=None):
                 raise ValueError(f"Invalid ACE {cad} grid or channel names")
             if cad == "1h":
                 data["speed"] = raw[:, names.index("swepam_speed")].copy().astype(np.float64)
+                status = archive["swepam_status_1h"]
+                if status.shape != data["speed"].shape:
+                    raise ValueError("Hourly SWEPAM status and speed grids differ")
+                data["truth_speed"] = np.where((status == 0) & np.isfinite(data["speed"]), data["speed"], np.nan)
                 data["hour_start"] = start
             lo = max(0, int(np.ceil((unix(cfg.train_start) - start) / cadence)))
             hi = min(len(raw), int(np.floor((unix(cfg.train_end) - start) / cadence)))
@@ -207,6 +213,7 @@ def load_datasets(cfg, normalization=None):
             raise ValueError("No valid ACE position metadata")
         data["position"][:, j] = np.interp(grid, grid[good], data["position"][good, j])
     data["latest_valid"] = np.maximum.accumulate(np.where(np.isfinite(data["speed"]), grid, -1))
+    data["latest_truth"] = np.maximum.accumulate(np.where(np.isfinite(data["truth_speed"]), grid, -1))
     data["speed_mean"], data["speed_std"] = data["normalization"]["1h/swepam_speed"]
     print("Loaded ACE channels: " + ", ".join(f"{c}: {len(data['ace'][c]['names'])}" for c in CADENCES), flush=True)
     return data
@@ -214,8 +221,9 @@ def load_datasets(cfg, normalization=None):
 
 def hourly_speed(data, times):
     k = np.rint((np.asarray(times) - data["hour_start"]) / HOUR).astype(np.int64)
-    valid = (k >= 0) & (k < len(data["speed"]))
-    return np.where(valid, data["speed"][np.clip(k, 0, len(data["speed"]) - 1)], np.nan)
+    truth = data["truth_speed"]
+    valid = (k >= 0) & (k < len(truth))
+    return np.where(valid, truth[np.clip(k, 0, len(truth) - 1)], np.nan)
 
 
 def observer_at(data, times):
@@ -232,15 +240,15 @@ def issue_times(data, cfg, split):
     lo, hi = (unix(getattr(cfg, f"{split}_start")), unix(getattr(cfg, f"{split}_end")))
     k = np.arange(len(data["speed"]))
     t = data["hour_start"] + k * HOUR
-    finite = np.isfinite(data["speed"])
-    cumulative = np.r_[0, np.cumsum(finite)]
+    cumulative = np.r_[0, np.cumsum(np.isfinite(data["truth_speed"]))]
     future = cumulative[np.minimum(k + HORIZON + 1, len(k))] - cumulative[np.minimum(k + 1, len(k))]
     recent_hours = int(round(-cfg.history_windows[0][0] * 24))
-    past = cumulative[k] - cumulative[np.maximum(k - recent_hours, 0)]
+    past = np.r_[0, np.cumsum(np.isfinite(data["speed"]))]
+    has_recent_input = past[k] > past[np.maximum(k - recent_hours, 0)]
     # ACE hourly timestamps mark averaging STARTS. The final target's whole
     # averaging interval must end within its split, and all inputs end by t0.
     good = (t >= lo) & (t + (HORIZON + 1) * HOUR <= hi) & (k + HORIZON < len(k))
-    good &= (future >= cfg.min_valid_targets) & (past > 0)
+    good &= (future >= cfg.min_valid_targets) & has_recent_input
     stride = cfg.train_issue_hours if split == "train" else 6
     good &= np.rint(t / HOUR).astype(np.int64) % stride == 0
     return t[good]
@@ -271,8 +279,8 @@ def make_sample(data, t0, cfg):
     recent = int(round(-cfg.history_windows[0][0] * 24))
     observed = previous >= max(k - recent, 0) and previous >= 0
     last = data["speed"][previous] if observed else data["speed_mean"]
-    pidx = int(data["latest_valid"][min(k, len(data["speed"]) - 1)]) if k >= 0 else -1
-    persistence = data["speed"][pidx] if pidx >= 0 else np.nan
+    pidx = int(data["latest_truth"][min(k, len(data["truth_speed"]) - 1)]) if k >= 0 else -1
+    persistence = data["truth_speed"][pidx] if pidx >= 0 else np.nan
     target_times = t0 + HOUR * np.arange(1, HORIZON + 1)
     target = hourly_speed(data, target_times)
     valid = np.isfinite(target)
