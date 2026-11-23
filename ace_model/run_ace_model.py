@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch the ACE-only spherical LSTM on GPU.
+"""Launch the ACE-only temporal attention and LSTM model on GPU.
 
 All training/model CLI options are forwarded to train_ace_rnn.py. Defaults use
 solar_wind_teacher in the same W&B entity as the teacher, with ACE/LSTM tags.
@@ -35,19 +35,12 @@ def main(argv=None):
         require_gpu()
     os.environ.setdefault("WANDB_ENTITY", DEFAULT_ENTITY)
     tags = [tag.strip() for tag in os.environ.get("WANDB_TAGS", "").split(",") if tag.strip()]
-    os.environ["WANDB_TAGS"] = ",".join(dict.fromkeys([*tags, "ace-only", "lstm", "spherical-memory"]))
+    os.environ["WANDB_TAGS"] = ",".join(dict.fromkeys([*tags, "ace-only", "lstm", "temporal-attention"]))
     if __package__:
         from . import train_ace_rnn as trainer
     else:
         import train_ace_rnn as trainer
-    # Put defaults first so explicit CLI values take precedence in argparse.
-    forwarded = ["--wandb-project", DEFAULT_PROJECT, "--run-name", "ace_rnn_timse", *args]
-    original_argv = sys.argv
-    try:
-        sys.argv = [sys.argv[0], *forwarded]
-        trainer.main()
-    finally:
-        sys.argv = original_argv
+    trainer.main(["--wandb-project", DEFAULT_PROJECT, *args])
 
 
 if __name__ == "__main__":

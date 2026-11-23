@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build model-independent ACE examples from the status-0 archive.
 
-HDF5 stores pooled channel values, observation counts and ages, time and
-observer geometry, and 72 hourly verification speeds. Coordinates use a
+HDF5 stores native five-minute values in the recent window and native hourly
+values in all four windows, with observation ages, observer geometry and
+72 hourly verification speeds. Coordinates use a
 deterministic Earth ephemeris with an ACE offset when its provenance permits.
 All timestamps are Unix seconds UTC. Missing values have explicit masks.
 """
@@ -23,8 +24,8 @@ DAY = 24 * HOUR
 HORIZON = 72
 CUTOFF = 3 * HOUR
 WINDOWS = ((-8, 0), (-35, -19), (-62, -46), (-89, -73))
-CADENCES = {"1m": 60, "5m": 300, "1h": HOUR}
-POOL_SECONDS = (1800, 14400, 14400, 14400)
+CADENCES = {"5m": 300, "1h": HOUR}
+CADENCE_WINDOWS = {"5m": (0,), "1h": tuple(range(len(WINDOWS)))}
 START = int(np.datetime64("2001-08-07", "s").astype(int))
 END = int(np.datetime64("2026-10-26", "s").astype(int))
 ROOT = Path("/scratch/habjan.e/solar_data")
@@ -177,11 +178,10 @@ def geometry_at(stamps, position, cutoff):
     return observer.astype(np.float32), known
 
 
-def pool_window(t0, cutoff, cadence, window, position):
+def native_window(t0, cutoff, cadence, window, position):
     step = CADENCES[cadence]
     lo, hi = WINDOWS[window]
     n = (hi - lo) * DAY // step
-    width = max(1, POOL_SECONDS[window] // step)
     stamps = t0 + lo * DAY + step * np.arange(n)
     data = _STATE["cadences"][cadence]
     rows = np.full((n, data.shape[1]), np.nan, np.float32)
@@ -193,24 +193,14 @@ def pool_window(t0, cutoff, cadence, window, position):
     age_known = (latest >= 0) & eligible[:, None]
     age = np.where(age_known, (row_index - latest) * (step / 60), 0).astype(np.float32)
 
-    def blocks(values):
-        if n % width:
-            values = np.pad(values, ((0, -n % width),) + ((0, 0),) * (values.ndim - 1))
-        return values.reshape(-1, width, *values.shape[1:])
-
-    counts = blocks(observed).sum(axis=1).astype(np.uint16)
-    age_count = blocks(age_known).sum(axis=1).astype(np.uint16)
-    pooled = blocks(np.where(observed, rows, 0.)).sum(axis=1) / np.maximum(counts, 1)
-    age_mean = blocks(age).sum(axis=1) / np.maximum(age_count, 1)
-    row_valid = observed.any(axis=1)
-    row_count = blocks(row_valid).sum(axis=1)
-    center = blocks(np.where(row_valid, stamps - t0, 0)).sum(axis=1) / np.maximum(row_count, 1)
-    observer, ace_geometry = geometry_at(t0 + center, position, cutoff)
+    token_valid = observed.any(axis=1)
+    observer, ace_geometry = geometry_at(stamps, position, cutoff)
     return {
-        "values": pooled.astype(np.float32), "observed": counts > 0, "count": counts,
-        "age_mean_minutes": age_mean.astype(np.float32), "age_count": age_count,
-        "token_valid": row_count > 0, "time_offset_seconds": center.astype(np.float32),
-        "observer": observer, "ace_geometry": ace_geometry & (row_count > 0),
+        "values": np.where(observed, rows, 0.), "observed": observed,
+        "count": observed.astype(np.uint16),
+        "age_mean_minutes": age, "age_count": age_known.astype(np.uint16),
+        "token_valid": token_valid, "time_offset_seconds": (stamps - t0).astype(np.float32),
+        "observer": observer, "ace_geometry": ace_geometry & token_valid,
     }
 
 
@@ -218,9 +208,9 @@ def example(t0):
     cutoff = t0 - CUTOFF
     position = available_position(cutoff)
     result = {"t0": np.int64(t0), "input_cutoff": np.int64(cutoff)}
-    for cadence in CADENCES:
-        for window in range(len(WINDOWS)):
-            fields = pool_window(t0, cutoff, cadence, window, position)
+    for cadence, windows in CADENCE_WINDOWS.items():
+        for window in windows:
+            fields = native_window(t0, cutoff, cadence, window, position)
             result.update({f"history/{cadence}/window_{window}/{key}": value
                            for key, value in fields.items()})
     target_times = t0 + LEADS
@@ -248,11 +238,13 @@ def write_split(path, split, times, args, pool):
     bounds = split_bounds()[split]
     with h5py.File(path, "w") as out:
         out.attrs.update({
-            "schema_version": 1, "split": split, "bounds_utc_seconds": bounds,
+            "schema_version": 2, "split": split, "bounds_utc_seconds": bounds,
             "input_cutoff_seconds": CUTOFF, "history_windows_days": WINDOWS,
             "geometry_columns": "Carrington longitude deg, latitude deg, radius km",
             "geometry_method": "builtin Earth ephemeris (6-hour knots); issued NOAA points; bounded linear GSE extrapolation",
-            "pool_seconds": POOL_SECONDS, "seed": args.seed, "accepted_status": 0,
+            "cadence_seconds_json": json.dumps(CADENCES),
+            "cadence_windows_json": json.dumps(CADENCE_WINDOWS),
+            "seed": args.seed, "accepted_status": 0,
             "normalization_json": json.dumps(_STATE["normalization"]),
             "source_json": json.dumps(_STATE["source"]),
         })

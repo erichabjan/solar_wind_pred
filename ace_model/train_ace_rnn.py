@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained ACE RNN data loading, TIMSE training, evaluation and checkpoints.
+"""ACE HDF5 loading, TIMSE training, evaluation and checkpoints.
 
 Run directly (no teacher or image cache required)::
     python ace_model/train_ace_rnn.py --no-wandb --run-name ace_rnn_timse
@@ -9,19 +9,20 @@ Run directly (no teacher or image cache required)::
 The compositional objective uses training-only, lead-specific quantiles and
 population tail probabilities. MSE/TIMSE running estimates supply detached
 outer-gradient coefficients; batches estimate the inner moments with fixed
-population valid-target normalization. Validation always recomputes the exact
-100-interval competition score on its complete population, never by batch.
+population valid-target normalization. Validation combines all evaluated cycles
+before computing lead-wise scores. Benchlab baselines use the scoring archive.
+Observer geometry is read directly from the prepared HDF5 files.
 
 Checkpoints are single atomic msgpack files containing optimizer/model state,
 RNG, running moments, normalization, fixed tail reference, configs and scores.
 --resume restores all of these and checks source identity and configuration.
 This is an SCGD-inspired practical estimator, not a convergence guarantee for
-LSTM + AdamW. The original batch competition objective is available for ablation.
+LSTM + AdamW. Per-target tail weights are computed before training.
 """
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from itertools import count
+from itertools import count, islice
 from pathlib import Path
 import argparse
 import hashlib
@@ -31,8 +32,8 @@ import os
 import sys
 import tempfile
 import time
-import warnings
 
+import h5py
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -41,26 +42,28 @@ from flax import serialization
 from flax.training import train_state
 
 if __package__:
-    from .ace_rnn import ACERNN, ACERNNConfig
+    from .ace_rnn import ACERNN, ACERNNConfig, DAY, HOUR, WINDOWS
 else:
-    from ace_rnn import ACERNN, ACERNNConfig
+    from ace_rnn import ACERNN, ACERNNConfig, DAY, HOUR, WINDOWS
 
-HOUR, DAY, HORIZON = 3600., 86400., 72
-HISTORY_WINDOWS = ((-8., 0.), (-35., -19.), (-62., -46.), (-89., -73.))
-CADENCES = ("1m", "5m", "1h")
-CHECKPOINT_VERSION = 1
+HORIZON = 72
+CHECKPOINT_VERSION = 3
+DATASET_ROOT = Path("/scratch/habjan.e/solar_data/preprocess_data/ace_only")
+VALIDATION_ACE_CACHE = DATASET_ROOT.parents[1] / "cache/ace.npz"
+PERSISTENCE_LOOKBACK_HOURS = 72
+CLIMATOLOGY_KMS = 469.5
+FORECAST_SPEED_RANGE = (0., 10000.)
+HISTORY_LAYOUT = {"5m": (300, (0,)), "1h": (HOUR, tuple(range(len(WINDOWS))))}
+HISTORY_FIELDS = ("values", "observed", "age_mean_minutes", "age_count",
+                  "time_offset_seconds", "observer", "token_valid")
 
 
 @dataclass
 class TrainConfig:
-    cache_root: str = "/scratch/habjan.e/solar_data/cache"
-    train_start: str = "2010-05-01"
-    train_end: str = "2019-01-01"
-    val_start: str = "2019-01-01"
-    val_end: str = "2021-01-01"
-    history_windows: tuple = HISTORY_WINDOWS
-    train_issue_hours: int = 1
-    min_valid_targets: int = 1
+    train_files: tuple[str, ...] = (str(DATASET_ROOT / "training.hdf5"),)
+    validation_files: tuple[str, ...] = (str(DATASET_ROOT / "validation.hdf5"),)
+    validation_ace_cache: str = str(VALIDATION_ACE_CACHE)
+    load_limit: int | None = None
     batch_size: int = 16
     num_steps: int = 6000
     peak_lr: float = 3e-4
@@ -68,7 +71,6 @@ class TrainConfig:
     end_lr_fraction: float = .05
     weight_decay: float = 1e-4
     grad_clip: float = 1.
-    objective: str = "stable_timse"
     loss_scale_kms: float = 100.
     moment_decay: float = .95
     moment_floor: float = 1e-4  # normalized MSE; (1 km/s / 100 km/s)^2
@@ -81,13 +83,17 @@ class TrainConfig:
     log_every: int = 50
     max_runtime_hours: float = 7.5
     checkpoint_dir: str = "/scratch/habjan.e/solar_data/checkpoints"
-    run_name: str = "ace_rnn_timse"
+    run_name: str = "ace_rnn_native_timse"
     wandb_project: str | None = "solar_wind_ace_rnn"
     resume: str | None = None
 
     def validate(self):
-        if not unix(self.train_start) < unix(self.train_end) <= unix(self.val_start) < unix(self.val_end):
-            raise ValueError("Require chronological, nonoverlapping train/validation intervals")
+        if self.seed < 0:
+            raise ValueError("seed must be nonnegative")
+        if not self.train_files or not self.validation_files:
+            raise ValueError("Give at least one HDF5 path for each split")
+        if self.load_limit is not None and self.load_limit < 1:
+            raise ValueError("load_limit must be positive")
         for value in (self.batch_size, self.num_steps, self.calibration_batches,
                       self.workers, self.prefetch, self.eval_every, self.log_every):
             if not isinstance(value, int) or value < 1:
@@ -101,252 +107,184 @@ class TrainConfig:
             raise ValueError("Learning rate, gradient clip, scales and runtime must be finite and positive")
         if not math.isfinite(self.weight_decay) or self.weight_decay < 0:
             raise ValueError("weight_decay must be finite and nonnegative")
-        if self.objective not in ("stable_timse", "competition"):
-            raise ValueError("Unknown objective")
-        if not isinstance(self.train_issue_hours, int) or self.train_issue_hours < 1 or 24 % self.train_issue_hours:
-            raise ValueError("train_issue_hours must be a positive divisor of 24")
-        if not 1 <= self.min_valid_targets <= HORIZON:
-            raise ValueError("min_valid_targets must be in [1, 72]")
         if self.eval_max_batches is not None and self.eval_max_batches < 1:
             raise ValueError("eval_max_batches must be positive or None")
-        if len(self.history_windows) != 4 or any(not lo < hi <= 0 for lo, hi in self.history_windows):
-            raise ValueError("Require four causal history windows")
-        for lo, hi in self.history_windows:
-            if not float(lo * 24).is_integer() or not float(hi * 24).is_integer():
-                raise ValueError("History boundaries must lie on whole hours")
-        if self.history_windows[0][1] != 0 or any(
-                self.history_windows[i+1][1] > self.history_windows[i][0] for i in range(3)):
-            raise ValueError("History windows must be disjoint and ordered recent to oldest, ending at t0")
         if not self.run_name or Path(self.run_name).name != self.run_name:
             raise ValueError("run_name must be a filename component")
 
 
-def unix(date):
-    return float(np.datetime64(date, "s").astype(np.int64))
-
-
-def cycle_phase(t):
-    starts = np.array([unix(d) for d in ("1996-08-01", "2008-12-01", "2019-12-01")])
-    ends = np.append(starts[1:], starts[-1] + 11.03 * 365.25 * DAY)
-    k = np.clip(np.searchsorted(starts, t, side="right") - 1, 0, 2)
-    return ((np.asarray(t) - starts[k]) / (ends[k] - starts[k])).astype(np.float32)
-
-
-def transform_feature(name, x):
-    """Match the physical ACE transforms; normalization itself is training-only."""
-    x = np.asarray(x, np.float32)
-    if any(word in name for word in ("density", "temperature", "mag_bt", "epam_e", "epam_p", "sis_")):
-        with np.errstate(divide="ignore", invalid="ignore"):
-            return np.where(x > 0, np.log10(x), np.nan)
-    return x
-
-
 def source_identity(path):
-    path = Path(path).resolve()
     stat = path.stat()
     return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
-def load_datasets(cfg, normalization=None):
-    """Load all cached ACE channels, without importing another dataset utility.
+def load_hdf5_files(file_paths, *, split=None, limit=None, require_targets=True):
+    """Read a list of schema-2 files into RAM in path and row order.
 
-    Normalization uses transformed rows in [train_start, train_end) only.
-    A resumed run supplies the saved constants instead. Missing measurements
-    remain NaN until sample assembly; targets are never reconstructed.
+    For inference, pass require_targets=False to load model inputs without truth.
     """
-    cfg.validate()
-    path = Path(cfg.cache_root) / "ace.npz"
-    identity = source_identity(path)
-    data = {"ace": {}, "normalization": {}, "source": identity}
-    with np.load(path, allow_pickle=False) as archive:
-        if "swepam_status_1h" not in archive:
-            raise ValueError("ACE cache lacks hourly SWEPAM status. Rebuild it with build_dataset.py ace.")
-        for cad in CADENCES:
-            raw = archive[f"ace_{cad}"]
-            names = [str(n) for n in archive[f"names_{cad}"]]
-            start, cadence = float(archive[f"ace_{cad}_start"]), float(archive[f"ace_{cad}_cadence"])
-            expected_cadence = {"1m": 60., "5m": 300., "1h": HOUR}[cad]
-            if raw.ndim != 2 or raw.shape[1] != len(names) or len(set(names)) != len(names) or cadence != expected_cadence:
-                raise ValueError(f"Invalid ACE {cad} grid or channel names")
-            if cad == "1h":
-                data["speed"] = raw[:, names.index("swepam_speed")].copy().astype(np.float64)
-                status = archive["swepam_status_1h"]
-                if status.shape != data["speed"].shape:
-                    raise ValueError("Hourly SWEPAM status and speed grids differ")
-                data["truth_speed"] = np.where((status == 0) & np.isfinite(data["speed"]), data["speed"], np.nan)
-                data["hour_start"] = start
-            lo = max(0, int(np.ceil((unix(cfg.train_start) - start) / cadence)))
-            hi = min(len(raw), int(np.floor((unix(cfg.train_end) - start) / cadence)))
-            if hi <= lo:
-                raise ValueError(f"No training-period ACE {cad} rows")
-            for j, name in enumerate(names):
-                key = f"{cad}/{name}"
-                x = transform_feature(name, raw[:, j])
-                if normalization is None:
-                    ref = x[lo:hi]
-                    ref = ref[np.isfinite(ref)].astype(np.float64)
-                    if len(ref):
-                        mean, std = float(ref.mean()), float(ref.std())
-                        std = std if std > 1e-6 else 1.
-                    else:
-                        warnings.warn(f"{key} has no valid training rows; using neutral normalization")
-                        mean, std = 0., 1.
-                else:
-                    mean, std = normalization[key]
-                if not np.isfinite(mean) or not np.isfinite(std) or std <= 0:
-                    raise ValueError(f"Invalid normalization for {key}")
-                data["normalization"][key] = [float(mean), float(std)]
-                raw[:, j] = (x - mean) / std
-            data["ace"][cad] = {"values": raw, "names": names, "start": start, "cadence": cadence}
-        data["position"] = np.stack([archive[k] for k in
-            ("pos_crln_unwrapped", "pos_crlt", "pos_r_km")], -1).astype(np.float64)
-    if source_identity(path) != identity:
-        raise ValueError("ACE cache changed while loading; retry after cache publication finishes")
-    if len(data["position"]) != len(data["speed"]):
-        raise ValueError("Position and hourly speed grids differ")
-    # Position interpolation is geometric metadata, never a reconstruction of
-    # verifying speeds. Fill missing position rows so the model cannot see NaNs.
-    grid = np.arange(len(data["position"]))
-    for j in range(3):
-        good = np.isfinite(data["position"][:, j])
-        if not good.any():
-            raise ValueError("No valid ACE position metadata")
-        data["position"][:, j] = np.interp(grid, grid[good], data["position"][good, j])
-    data["latest_valid"] = np.maximum.accumulate(np.where(np.isfinite(data["speed"]), grid, -1))
-    data["latest_truth"] = np.maximum.accumulate(np.where(np.isfinite(data["truth_speed"]), grid, -1))
-    data["speed_mean"], data["speed_std"] = data["normalization"]["1h/swepam_speed"]
-    print("Loaded ACE channels: " + ", ".join(f"{c}: {len(data['ace'][c]['names'])}" for c in CADENCES), flush=True)
+    paths = [Path(path).resolve() for path in file_paths]
+    if not paths or len(set(paths)) != len(paths):
+        raise ValueError("Expected a nonempty list of distinct HDF5 paths")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be positive")
+    metadata, specs, sizes, sources = None, None, [], []
+    for path in paths:
+        sources.append(source_identity(path))
+        with h5py.File(path, "r") as f:
+            if f.attrs.get("schema_version") != 2 or f.attrs.get("accepted_status") != 0:
+                raise ValueError(f"{path}: expected status-0 ACE HDF5 schema 2")
+            if split is not None and f.attrs.get("split") != split:
+                raise ValueError(f"{path}: expected split {split}")
+            if (f.attrs.get("input_cutoff_seconds") != 3 * HOUR
+                    or not np.array_equal(f.attrs.get("history_windows_days"), WINDOWS)
+                    or not np.array_equal(f["forecast/lead_seconds"][:], HOUR * np.arange(1, HORIZON + 1))):
+                raise ValueError(f"{path}: unexpected cutoff, history windows or forecast leads")
+            names = {c: f[f"features/{c}"].asstr()[:].tolist() for c in HISTORY_LAYOUT}
+            norm = json.loads(f.attrs["normalization_json"])
+            current_metadata = {"feature_names": names, "normalization": norm}
+            if metadata is not None and current_metadata != metadata:
+                raise ValueError(f"{path}: channel names or normalization differ across files")
+            metadata = current_metadata
+
+            fields = {"t0": ((), np.int64), "issue/last_speed_kms": ((), np.float32),
+                      "issue/last_speed_valid": ((), bool),
+                      "forecast/observer": ((HORIZON, 3), np.float32)}
+            if require_targets:
+                fields.update({"target/speed_kms": ((HORIZON,), np.float32),
+                               "target/valid": ((HORIZON,), bool)})
+            for cadence, (step, windows) in HISTORY_LAYOUT.items():
+                if not names[cadence] or len(set(names[cadence])) != len(names[cadence]):
+                    raise ValueError(f"{path}: invalid channel names for {cadence}")
+                for window in windows:
+                    lo, hi = WINDOWS[window]
+                    n = (hi - lo) * DAY // step
+                    channels = (n, len(names[cadence]))
+                    shapes = (channels, channels, channels, channels, (n,), (n, 3), (n,))
+                    types = (np.float32, bool, np.float32, np.uint16, np.float32, np.float32, bool)
+                    prefix = f"history/{cadence}/window_{window}/"
+                    fields.update({prefix + key: (shape, dtype)
+                                   for key, shape, dtype in zip(HISTORY_FIELDS, shapes, types)})
+            count_rows = len(f["t0"])
+            if not count_rows:
+                raise ValueError(f"{path}: empty split")
+            for key, (shape, dtype) in fields.items():
+                if key not in f or f[key].shape != (count_rows, *shape) or f[key].dtype != np.dtype(dtype):
+                    raise ValueError(f"{path}: invalid or missing dataset {key}")
+            specs = fields
+            sizes.append(count_rows)
+
+    total = sum(sizes) if limit is None else min(sum(sizes), limit)
+    arrays = {key: np.empty((total, *shape), dtype) for key, (shape, dtype) in specs.items()}
+    print(f"Loading {total:,} {split or 'ACE'} examples from {len(paths)} HDF5 file(s) "
+          f"({sum(a.nbytes for a in arrays.values()) / 2**30:.1f} GiB in RAM)", flush=True)
+    offset = 0
+    for path, size, identity in zip(paths, sizes, sources):
+        if source_identity(path) != identity:
+            raise ValueError(f"{path}: file changed during loading")
+        rows = min(size, total - offset)
+        if not rows:
+            break
+        with h5py.File(path, "r") as f:
+            for key, array in arrays.items():
+                f[key].read_direct(array, np.s_[:rows], np.s_[offset:offset + rows])
+        if source_identity(path) != identity:
+            raise ValueError(f"{path}: file changed during loading")
+        offset += rows
+
+    if len(np.unique(arrays["t0"])) != total:
+        raise ValueError("Duplicate ACE issue times across HDF5 rows")
+    inputs = {
+        "history": {cadence: {
+            f"window_{w}": {key: arrays[f"history/{cadence}/window_{w}/{key}"]
+                            for key in HISTORY_FIELDS}
+            for w in windows} for cadence, (_, windows) in HISTORY_LAYOUT.items()},
+        "issue": {key: arrays[f"issue/{key}"] for key in ("last_speed_kms", "last_speed_valid")},
+        "forecast": {"observer": arrays["forecast/observer"]},
+    }
+    data = dict(metadata, source=sources, t0=arrays["t0"], inputs=inputs)
+    if require_targets:
+        data.update(target_kms=arrays["target/speed_kms"], valid=arrays["target/valid"])
     return data
 
 
-def hourly_speed(data, times):
-    k = np.rint((np.asarray(times) - data["hour_start"]) / HOUR).astype(np.int64)
-    truth = data["truth_speed"]
-    valid = (k >= 0) & (k < len(truth))
-    return np.where(valid, truth[np.clip(k, 0, len(truth) - 1)], np.nan)
-
-
-def observer_at(data, times):
-    x = (np.asarray(times) - data["hour_start"]) / HOUR
-    grid = np.arange(len(data["position"]))
-    pos = np.stack([np.interp(x, grid, data["position"][:, j]) for j in range(3)], -1)
-    pos[..., 0] %= 360.
-    return pos.astype(np.float32)
-
-
-def issue_times(data, cfg, split):
-    if split not in ("train", "val"):
-        raise ValueError("split must be train or val")
-    lo, hi = (unix(getattr(cfg, f"{split}_start")), unix(getattr(cfg, f"{split}_end")))
-    k = np.arange(len(data["speed"]))
-    t = data["hour_start"] + k * HOUR
-    cumulative = np.r_[0, np.cumsum(np.isfinite(data["truth_speed"]))]
-    future = cumulative[np.minimum(k + HORIZON + 1, len(k))] - cumulative[np.minimum(k + 1, len(k))]
-    recent_hours = int(round(-cfg.history_windows[0][0] * 24))
-    past = np.r_[0, np.cumsum(np.isfinite(data["speed"]))]
-    has_recent_input = past[k] > past[np.maximum(k - recent_hours, 0)]
-    # ACE hourly timestamps mark averaging STARTS. The final target's whole
-    # averaging interval must end within its split, and all inputs end by t0.
-    good = (t >= lo) & (t + (HORIZON + 1) * HOUR <= hi) & (k + HORIZON < len(k))
-    good &= (future >= cfg.min_valid_targets) & has_recent_input
-    stride = cfg.train_issue_hours if split == "train" else 6
-    good &= np.rint(t / HOUR).astype(np.int64) % stride == 0
-    return t[good]
-
-
-def series_window(data, cad, t0, lo, hi):
-    series = data["ace"][cad]
-    cadence = series["cadence"]
-    n = int(round((hi - lo) * DAY / cadence))
-    first = int(np.ceil((t0 + lo * DAY - series["start"]) / cadence - 1e-9))
-    idx = first + np.arange(n)
-    inside = (idx >= 0) & (idx < len(series["values"]))
-    x = np.full((n, len(series["names"])), np.nan, np.float32)
-    x[inside] = series["values"][idx[inside]]
-    valid = np.isfinite(x)
-    last = np.maximum.accumulate(np.where(valid, np.arange(n)[:, None], -1), axis=0)
-    age = np.where(last >= 0, (np.arange(n)[:, None] - last) * cadence / 60., -1.).astype(np.float32)
-    times = series["start"] + idx * cadence
-    return {"values": np.where(valid, x, 0.), "valid": valid, "age_minutes": age,
-            "time_days": ((times - t0) / DAY).astype(np.float32), "cycle_phase": cycle_phase(times),
-            "observer": observer_at(data, times)}
-
-
-def make_sample(data, t0, cfg):
-    k = int(round((t0 - data["hour_start"]) / HOUR))
-    # Model sees at most row k-1; the official persistence baseline may use k.
-    previous = int(data["latest_valid"][max(k - 1, 0)]) if k > 0 else -1
-    recent = int(round(-cfg.history_windows[0][0] * 24))
-    observed = previous >= max(k - recent, 0) and previous >= 0
-    last = data["speed"][previous] if observed else data["speed_mean"]
-    pidx = int(data["latest_truth"][min(k, len(data["truth_speed"]) - 1)]) if k >= 0 else -1
-    persistence = data["truth_speed"][pidx] if pidx >= 0 else np.nan
-    target_times = t0 + HOUR * np.arange(1, HORIZON + 1)
-    target = hourly_speed(data, target_times)
-    valid = np.isfinite(target)
-    recurrence = hourly_speed(data, target_times - 27 * DAY)
-    return {"inputs": {"ace": {c: [series_window(data, c, t0, lo, hi) for lo, hi in cfg.history_windows] for c in CADENCES},
-                       "issue": {"t0_cycle_phase": cycle_phase(t0),
-                                 "last_speed_z": np.float32((last - data["speed_mean"]) / data["speed_std"]),
-                                 "last_speed_valid": np.bool_(observed)},
-                       "target_geometry": {"time_days": (np.arange(1, HORIZON + 1) / 24.).astype(np.float32),
-                                           "cycle_phase": cycle_phase(target_times), "observer": observer_at(data, target_times)}},
-            "target_kms": np.where(valid, target, 0.).astype(np.float32), "valid": valid,
-            "persistence": np.full(HORIZON, persistence, np.float32),
-            "recurrence": np.where(np.isfinite(recurrence), recurrence, persistence).astype(np.float32),
-            "t0": np.float64(t0)}
-
-
-def collate(samples):
-    return jax.tree_util.tree_map(lambda *xs: np.stack(xs), *samples)
-
-
-def make_batch(data, times, cfg, pad=False):
-    samples = [make_sample(data, t, cfg) for t in times]
-    n = len(samples)
-    if not n:
-        raise ValueError("Empty batch")
-    if pad:
-        samples += [samples[-1]] * (cfg.batch_size - n)
-    batch = collate(samples)
-    if pad:
+def make_batch(data, indices, batch_size=None):
+    n = len(indices)
+    if batch_size is not None and n < batch_size:
+        indices = np.pad(indices, (0, batch_size - n), mode="edge")
+    batch = {"inputs": jax.tree_util.tree_map(lambda x: x[indices], data["inputs"]),
+             "n_examples": n, "t0": data["t0"][indices]}
+    if "target_kms" in data:
+        batch.update(target_kms=data["target_kms"][indices], valid=data["valid"][indices])
         batch["valid"][n:] = False
-    batch["n_examples"] = np.int32(n)
+    if "tail_weights" in data:
+        batch["tail_weights"] = data["tail_weights"][indices]
     return batch
 
 
-def data_loader(data, times, cfg, *, training=False, start_batch=0, calibration=False):
-    """Deterministic prefetch; batch identity depends on seed/index, not threads."""
-    if not len(times):
-        raise ValueError("No eligible issue times")
-    if training:
-        indices = count(start_batch)
-        def build(i):
-            rng = np.random.default_rng([cfg.seed, i, 1 if calibration else 0])
-            return make_batch(data, rng.choice(times, cfg.batch_size), cfg)
-    else:
-        indices = range(0, len(times), cfg.batch_size)
-        def build(i):
-            return make_batch(data, times[i:i + cfg.batch_size], cfg, pad=True)
-    pool = ThreadPoolExecutor(max_workers=cfg.workers)
-    queue = deque()
-    try:
-        iterator = iter(indices)
-        for _ in range(cfg.prefetch):
-            i = next(iterator, None)
-            if i is None:
-                break
-            queue.append(pool.submit(build, i))
-        while queue:
-            batch = queue.popleft().result()
-            yield batch
-            i = next(iterator, None)
-            if i is not None:
-                queue.append(pool.submit(build, i))
-    finally:
-        for future in queue:
-            future.cancel()
-        pool.shutdown(wait=True, cancel_futures=True)
+def infinite_data_loader(data, batch_size, seed, *, start_batch=0, stream_id=0, workers=1, prefetch=2):
+    """Sample uniformly with replacement. Each batch is reproducible on resume."""
+    size = len(data["t0"])
+    if size < 1 or min(batch_size, workers, prefetch) < 1 or min(seed, start_batch, stream_id) < 0:
+        raise ValueError("Invalid infinite loader size, seed or start batch")
+
+    def build(step):
+        rng = np.random.default_rng([seed, step, stream_id])
+        return make_batch(data, rng.integers(size, size=batch_size))
+
+    steps = count(start_batch)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        queue = deque(pool.submit(build, next(steps)) for _ in range(prefetch))
+        try:
+            while True:
+                batch = queue.popleft().result()
+                queue.append(pool.submit(build, next(steps)))
+                yield batch
+        finally:
+            for future in queue:
+                future.cancel()
+
+
+def evaluation_batches(data, cfg, order):
+    for i in range(0, len(order), cfg.batch_size):
+        yield make_batch(data, order[i:i + cfg.batch_size], cfg.batch_size)
+
+
+def validation_baselines(path, data):
+    """Build scoring-only baselines from the hourly status-0 archive."""
+    path = Path(path).resolve()
+    identity = source_identity(path)
+    with np.load(path, allow_pickle=False) as archive:
+        start = int(archive["ace_1h_start"])
+        if archive["ace_1h_cadence"].item() != HOUR:
+            raise ValueError(f"{path}: scoring archive must have an hourly grid")
+        channel = archive["names_1h"].tolist().index("swepam_speed")
+        speed = archive["ace_1h"][:, channel]
+        status = archive["swepam_status_1h"]
+    if speed.shape != status.shape or source_identity(path) != identity:
+        raise ValueError(f"{path}: scoring archive changed or the status grid is misaligned")
+    truth = np.where((status == 0) & np.isfinite(speed) & (speed > 0), speed, np.nan)
+    offsets = data["t0"] - start
+    issue = offsets // HOUR
+    leads = np.arange(1, HORIZON + 1)
+    if np.any(offsets % HOUR) or issue.min() < 0 or issue.max() + HORIZON >= len(truth):
+        raise ValueError(f"{path}: scoring archive does not cover validation issue times and leads")
+    observed = truth[issue[:, None] + leads]
+    valid = np.isfinite(observed)
+    if (not np.array_equal(valid, data["valid"])
+            or not np.array_equal(observed[valid], data["target_kms"][valid])):
+        raise ValueError(f"{path}: scoring archive differs from the HDF5 validation targets")
+    hourly = np.arange(len(truth))
+    latest = np.maximum.accumulate(np.where(np.isfinite(truth), hourly, -1))[issue]
+    has_persistence = (latest >= 0) & (issue - latest <= PERSISTENCE_LOOKBACK_HOURS)
+    persistence = np.where(has_persistence, truth[np.maximum(latest, 0)], np.nan)[:, None]
+    recurrence_indices = issue[:, None] + leads - 27 * DAY // HOUR
+    recurrence = np.where(recurrence_indices >= 0, truth[np.maximum(recurrence_indices, 0)], np.nan)
+    return {
+        "persistence": np.broadcast_to(persistence, observed.shape),
+        "recurrence": np.where(np.isfinite(recurrence), recurrence, persistence),
+        "climatology": np.full(observed.shape, CLIMATOLOGY_KMS),
+    }, identity
 
 
 def fit_tail_reference(observed, valid):
@@ -364,7 +302,7 @@ def fit_tail_reference(observed, valid):
         probability = (len(x) - np.searchsorted(x, q[:-1], side="left")) / len(x)
         if q[-1] == q[0]:
             inc = np.zeros(100)
-            inc[0] = 1.  # ordinary-MSE fallback, same as validation scorer
+            inc[0] = 1.  # Preserve a training gradient when targets are constant.
         else:
             inc = np.diff(q) / (q[-1] - q[0]) / probability
         thresholds.append(q[:-1])
@@ -376,21 +314,27 @@ def fit_tail_reference(observed, valid):
             "valid_probability": valid.mean(0).astype(np.float32)}
 
 
-def batch_components(prediction, observed, valid, reference, scale_kms):
-    """Unbiased population moments under uniform sampling of training issue times.
+def precompute_tail_weights(observed, valid, reference):
+    """Sum the contributions of all thresholds at or below each valid target."""
+    weights = np.zeros(observed.shape, np.float32)
+    for lead in range(observed.shape[1]):
+        use = valid[:, lead] & np.isfinite(observed[:, lead])
+        thresholds = reference["thresholds"][lead]
+        cumulative = np.r_[0., np.cumsum(reference["increments"][lead], dtype=np.float64)]
+        targets = observed[use, lead].astype(thresholds.dtype, copy=False)
+        indices = np.searchsorted(thresholds, targets, side="right")
+        weights[use, lead] = cumulative[indices]
+    return weights
 
-    Use fixed P_train(valid at lead), not each batch's random valid count. Do
-    not divide by a batch sum of tail weights: that would redefine TIMSE.
-    """
+
+def batch_components(prediction, observed, valid, tail_weights, valid_probability, scale_kms):
+    """Estimate lead-wise MSE and TIMSE with fixed population denominators."""
     valid = jnp.asarray(valid, bool) & jnp.isfinite(observed)
     obs = jnp.where(valid, observed, 0.)
-    thresholds = jnp.asarray(reference["thresholds"])
-    increments = jnp.asarray(reference["increments"])
-    weights = jnp.sum((obs[..., None] >= thresholds[None]) * increments[None], -1)
     error = jnp.where(valid, prediction - obs, 0.) / scale_kms
-    e2 = error ** 2
-    denom = prediction.shape[0] * jnp.asarray(reference["valid_probability"])
-    return e2.sum(0) / denom, (weights * e2).sum(0) / denom
+    squared_error = error ** 2
+    denom = prediction.shape[0] * jnp.asarray(valid_probability)
+    return squared_error.sum(0) / denom, (tail_weights * squared_error).sum(0) / denom
 
 
 def compositional_loss(mse, timse, running_mse, running_timse, floor):
@@ -401,35 +345,13 @@ def compositional_loss(mse, timse, running_mse, running_timse, floor):
     return jnp.mean(score / (4. * a) * mse + score / (4. * b) * timse)
 
 
-def competition_loss(prediction, observed, valid):
-    """Original per-batch geometric score, for an explicitly selected ablation."""
-    valid = jnp.asarray(valid, bool) & jnp.isfinite(observed)
-    n = valid.sum(0)
-    y = jnp.sort(jnp.where(valid, observed, jnp.inf), axis=0).T
-    positions = jnp.linspace(0., 1., 101)[None] * jnp.maximum(n[:, None] - 1, 0)
-    lo = jnp.floor(positions).astype(jnp.int32)
-    hi = jnp.minimum(lo + 1, jnp.maximum(n[:, None] - 1, 0))
-    low, high = jnp.take_along_axis(y, lo, 1), jnp.take_along_axis(y, hi, 1)
-    q = jnp.where(n[:, None] > 0, low + (positions - lo) * (high - low), 0.)
-    q = jax.lax.stop_gradient(q)
-    obs = jnp.where(valid, observed, 0.)
-    e2 = jnp.where(valid, (prediction - obs) ** 2, 0.)
-    mse = e2.sum(0) / jnp.maximum(n, 1)
-    above = valid.T[:, None, :] & (obs.T[:, None, :] >= q[..., None])
-    tails = (above * e2.T[:, None, :]).sum(-1) / jnp.maximum(above.sum(-1), 1)
-    span = q[:, -1] - q[:, 0]
-    timse = jnp.sum(jnp.diff(q, axis=-1) * tails[:, :-1], -1) / jnp.where(span > 0, span, 1.)
-    timse = jnp.where(span > 0, timse, mse)
-    scores = ((mse + 1e-6) * (timse + 1e-6)) ** .25
-    return jnp.where(n > 0, scores, 0.).sum() / jnp.maximum((n > 0).sum(), 1)
-
-
 def score_summary(prediction, observed, valid, persistence):
     """Exact full-population official metric, float64 NumPy and linear quantiles."""
     observed = np.asarray(observed, np.float64)
     pred = np.asarray(prediction, np.float64)
     valid = np.asarray(valid, bool) & np.isfinite(observed)
-    missing = ~np.isfinite(pred)
+    lower, upper = FORECAST_SPEED_RANGE
+    missing = ~np.isfinite(pred) | (pred < lower) | (pred > upper)
     pred = np.where(missing, persistence, pred)
     if not np.isfinite(pred[valid]).all():
         raise ValueError("Persistence cannot replace a missing prediction")
@@ -445,19 +367,18 @@ def score_summary(prediction, observed, valid, persistence):
         y, p = y[order], p[order]
         errors = (p - y) ** 2
         mse[lead], bias[lead] = errors.mean(), (p - y).mean()
-        q = np.quantile(y, np.linspace(0., 1., 101), method="linear")
+        q = np.quantile(y, np.arange(101) / 100, method="linear")
         if q[-1] == q[0]:
-            timse[lead] = mse[lead]
+            timse[lead] = 0.
         else:
             idx = np.searchsorted(y, q[:-1], side="left")
             tail_sum = np.r_[np.cumsum(errors[::-1])[::-1], 0.]
             timse[lead] = np.dot(np.diff(q), tail_sum[idx] / (len(y) - idx)) / (q[-1] - q[0])
     rmse, trmse = np.sqrt(mse), np.sqrt(timse)
     score = (mse * timse) ** .25
-    errors = (pred - observed)[valid]
-    return {"S_final": float(score.mean()), "S_49_72": float(score[48:].mean()) if horizon >= 72 else float("nan"),
-            "rmse_mean": float(rmse.mean()), "trmse_mean": float(trmse.mean()),
-            "bias_mean": float(errors.mean()) if len(errors) else float("nan"),
+    return {"S_final": float(np.nanmean(score)), "S_49_72": float(np.nanmean(score[48:])) if horizon >= 72 else float("nan"),
+            "rmse_mean": float(np.nanmean(rmse)), "trmse_mean": float(np.nanmean(trmse)),
+            "bias_mean": float(np.nanmean(bias)),
             "n_pairs": int(valid.sum()), "n_replaced": int((missing & valid).sum()),
             "S_curve": score, "rmse_curve": rmse, "trmse_curve": trmse,
             "bias_curve": bias, "n_curve": counts}
@@ -481,27 +402,25 @@ def create_train_state(model, example_batch, cfg):
     return state, schedule
 
 
-def make_predict(model, mean, std):
+def make_predict(model):
     @jax.jit
     def predict(params, inputs):
-        return mean + std * model.apply({"params": params}, **inputs)["speed_z"]
+        return model.apply({"params": params}, **inputs)["speed_kms"]
     return predict
 
 
-def make_train_step(cfg, reference, mean, std):
-    reference = jax.tree_util.tree_map(jnp.asarray, reference)
+def make_train_step(cfg, valid_probability):
+    valid_probability = jnp.asarray(valid_probability)
     @jax.jit
-    def step(state, inputs, observed, valid):
+    def step(state, inputs, observed, valid, tail_weights):
         key, dropout_key = jax.random.split(state.rng)
         def loss_fn(params):
             out = state.apply_fn({"params": params}, **inputs, deterministic=False,
                                  rngs={"dropout": dropout_key})
-            prediction = mean + std * out["speed_z"]
-            mse, timse = batch_components(prediction, observed, valid, reference, cfg.loss_scale_kms)
-            if cfg.objective == "stable_timse":
-                loss = compositional_loss(mse, timse, state.running_mse, state.running_timse, cfg.moment_floor)
-            else:
-                loss = competition_loss(prediction, observed, valid) / cfg.loss_scale_kms
+            prediction = out["speed_kms"]
+            mse, timse = batch_components(prediction, observed, valid, tail_weights,
+                                          valid_probability, cfg.loss_scale_kms)
+            loss = compositional_loss(mse, timse, state.running_mse, state.running_timse, cfg.moment_floor)
             return loss, (mse, timse)
         (loss, (mse, timse)), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params)
         finite = jnp.isfinite(loss) & jnp.all(jnp.isfinite(mse)) & jnp.all(jnp.isfinite(timse))
@@ -521,14 +440,17 @@ def make_train_step(cfg, reference, mean, std):
     return step
 
 
-def calibrate_moments(state, predict, data, times, cfg, reference):
-    stream = data_loader(data, times, cfg, training=True, calibration=True)
+def calibrate_moments(state, predict, data, cfg, valid_probability):
+    stream = infinite_data_loader(data, cfg.batch_size, cfg.seed, stream_id=1,
+                                  workers=cfg.workers, prefetch=cfg.prefetch)
     moments = []
     try:
         for _ in range(cfg.calibration_batches):
             batch = next(stream)
             pred = predict(state.params, batch["inputs"])
-            moments.append(jax.device_get(batch_components(pred, batch["target_kms"], batch["valid"], reference, cfg.loss_scale_kms)))
+            components = batch_components(pred, batch["target_kms"], batch["valid"],
+                                          batch["tail_weights"], valid_probability, cfg.loss_scale_kms)
+            moments.append(jax.device_get(components))
     finally:
         stream.close()
     mse, timse = np.asarray(moments).mean(0)
@@ -538,27 +460,22 @@ def calibrate_moments(state, predict, data, times, cfg, reference):
                          running_timse=jnp.asarray(np.maximum(timse, cfg.moment_floor)))
 
 
-def evaluate(params, predict, data, times, cfg):
-    collected = {k: [] for k in ("model", "observed", "valid", "persistence", "recurrence")}
-    stream = data_loader(data, times, cfg)
-    n_forecasts = 0
+def evaluate(params, predict, data, baselines, cfg):
+    order = np.argsort(data["t0"])
+    batches = evaluation_batches(data, cfg, order)
     try:
-        for i, batch in enumerate(stream):
-            if cfg.eval_max_batches is not None and i >= cfg.eval_max_batches:
-                break
-            n = int(batch["n_examples"])
-            collected["model"].append(np.asarray(predict(params, batch["inputs"]))[:n])
-            for dest, src in (("observed", "target_kms"), ("valid", "valid"),
-                              ("persistence", "persistence"), ("recurrence", "recurrence")):
-                collected[dest].append(batch[src][:n])
-            n_forecasts += n
+        predictions = [np.asarray(predict(params, batch["inputs"]))[:batch["n_examples"]]
+                       for batch in islice(batches, cfg.eval_max_batches)]
     finally:
-        stream.close()
-    arrays = {k: np.concatenate(v) for k, v in collected.items()}
-    arrays["climatology"] = np.full_like(arrays["observed"], data["speed_mean"])
-    scores = {name: score_summary(arrays[name], arrays["observed"], arrays["valid"], arrays["persistence"])
-              for name in ("model", "persistence", "recurrence", "climatology")}
-    return {"scores": scores, "n_forecasts": n_forecasts, "full_split": n_forecasts == len(times)}
+        batches.close()
+    prediction = np.concatenate(predictions)
+    indices = order[:len(prediction)]
+    observed, valid = data["target_kms"][indices], data["valid"][indices]
+    persistence = baselines["persistence"][indices]
+    scores = {"model": score_summary(prediction, observed, valid, persistence)}
+    scores.update({name: score_summary(values[indices], observed, valid, persistence)
+                   for name, values in baselines.items()})
+    return {"scores": scores, "n_forecasts": len(indices), "full_split": len(indices) == len(order)}
 
 
 def json_safe(value):
@@ -596,10 +513,13 @@ def read_checkpoint(path):
 def check_resume(payload, data, cfg, model_cfg):
     meta = payload["metadata"]
     if meta["source"] != data["source"]:
-        raise ValueError("ACE cache changed since checkpoint; start a new experiment")
+        raise ValueError("ACE HDF5 inputs changed since checkpoint; start a new experiment")
     if meta["architecture_sha256"] != architecture_sha256() or meta["model_cfg"] != json_safe(asdict(model_cfg)):
         raise ValueError("Checkpoint architecture differs")
     ignored = {"checkpoint_dir", "run_name", "resume", "wandb_project", "max_runtime_hours", "eval_every", "log_every", "workers", "prefetch"}
+    if meta["train_cfg"].get("objective", "stable_timse") != "stable_timse":
+        raise ValueError("Checkpoint used the removed minibatch objective")
+    ignored.add("objective")
     now = json_safe(asdict(cfg))
     for key, value in meta["train_cfg"].items():
         if key not in ignored and value != now[key]:
@@ -613,39 +533,45 @@ def train_model(cfg, model_cfg=None):
     model_cfg = model_cfg or ACERNNConfig()
     if model_cfg.horizon_hours != HORIZON:
         raise ValueError("Competition training requires a 72-hour model")
+    prefix = Path(cfg.checkpoint_dir) / cfg.run_name
+    latest_path, best_path = str(prefix) + "_latest.msgpack", str(prefix) + "_best.msgpack"
+    if not cfg.resume and (Path(latest_path).exists() or Path(best_path).exists()):
+        raise FileExistsError("Run checkpoints already exist; use a new --run-name or --resume")
     start = time.monotonic()
     resume = read_checkpoint(cfg.resume) if cfg.resume else None
-    data = load_datasets(cfg, None if resume is None else resume["metadata"]["normalization"])
-    train_times, val_times = (issue_times(data, cfg, split) for split in ("train", "val"))
-    if not len(train_times) or not len(val_times):
-        raise ValueError("No eligible training or validation issue times")
+    train = load_hdf5_files(cfg.train_files, split="training", limit=cfg.load_limit)
+    val = load_hdf5_files(cfg.validation_files, split="validation", limit=cfg.load_limit)
+    if any(train[k] != val[k] for k in ("feature_names", "normalization")):
+        raise ValueError("Training and validation files use different features or normalization")
+    if train["t0"].max() + (HORIZON + 1) * HOUR > val["t0"].min():
+        raise ValueError("Training forecast hours overlap validation issue times")
+    baselines, scoring_source = validation_baselines(cfg.validation_ace_cache, val)
+    data = {"source": {"training": train["source"], "validation": val["source"],
+                       "scoring_archive": scoring_source},
+            "normalization": train["normalization"], "feature_names": train["feature_names"]}
     if resume is not None:
         check_resume(resume, data, cfg, model_cfg)
         reference = resume["metadata"]["tail_reference"]
     else:
-        targets = hourly_speed(data, train_times[:, None] + HOUR * np.arange(1, HORIZON + 1))
-        reference = fit_tail_reference(targets, np.isfinite(targets))
-        del targets
+        reference = fit_tail_reference(train["target_kms"], train["valid"])
+    train["tail_weights"] = precompute_tail_weights(train["target_kms"], train["valid"], reference)
+    valid_probability = reference["valid_probability"]
     model = ACERNN(model_cfg)
-    example = make_batch(data, train_times[:1], cfg)
+    example = make_batch(train, np.array([0]))
     state, schedule = create_train_state(model, example, cfg)
-    predict = make_predict(model, data["speed_mean"], data["speed_std"])
+    predict = make_predict(model)
     best, history = float("inf"), []
     if resume is not None:
         state = serialization.from_state_dict(state, resume["state"])
         best, history = resume["metadata"]["best_score"], resume["metadata"]["history"]
     else:
-        state = calibrate_moments(state, predict, data, train_times, cfg, reference)
-    prefix = Path(cfg.checkpoint_dir) / cfg.run_name
-    latest_path, best_path = str(prefix) + "_latest.msgpack", str(prefix) + "_best.msgpack"
-    if not cfg.resume and (Path(latest_path).exists() or Path(best_path).exists()):
-        raise FileExistsError("Run checkpoints already exist; use a new --run-name or --resume")
+        state = calibrate_moments(state, predict, train, cfg, valid_probability)
     if int(state.step) >= cfg.num_steps:
         raise ValueError("Checkpoint already reached the configured training horizon")
-    step_fn = make_train_step(cfg, reference, data["speed_mean"], data["speed_std"])
+    step_fn = make_train_step(cfg, valid_probability)
     n_params = sum(p.size for p in jax.tree_util.tree_leaves(state.params))
-    print(f"ACE RNN: {n_params:,} parameters; {len(train_times):,} training / {len(val_times):,} validation issue times", flush=True)
-    print(f"Objective {cfg.objective}; fixed training reference; running decay {cfg.moment_decay}; validation every 6 h", flush=True)
+    print(f"ACE RNN: {n_params:,} parameters; {len(train['t0']):,} training / {len(val['t0']):,} validation issue times", flush=True)
+    print(f"Objective stable_timse; fixed training reference; running decay {cfg.moment_decay}; validation every 6 h", flush=True)
     if cfg.eval_max_batches is not None:
         print("SMOKE/PARTIAL evaluation: scores are not full-validation competition scores", flush=True)
     run = None
@@ -653,12 +579,13 @@ def train_model(cfg, model_cfg=None):
         import wandb
         run = wandb.init(project=cfg.wandb_project, name=cfg.run_name,
                          config={"train": json_safe(asdict(cfg)), "model": json_safe(asdict(model_cfg)), "n_params": n_params})
-    stream = data_loader(data, train_times, cfg, training=True, start_batch=int(state.step))
+    stream = infinite_data_loader(train, cfg.batch_size, cfg.seed, start_batch=int(state.step),
+                                  workers=cfg.workers, prefetch=cfg.prefetch)
 
     def evaluate_and_save(reason):
         nonlocal best
         step = int(state.step)
-        result = evaluate(state.params, predict, data, val_times, cfg)
+        result = evaluate(state.params, predict, val, baselines, cfg)
         m = result["scores"]["model"]
         if not np.isfinite(m["S_final"]):
             raise ValueError("Validation score is not finite; verify target coverage")
@@ -668,11 +595,12 @@ def train_model(cfg, model_cfg=None):
         baseline = result["scores"]["persistence"]["S_final"]
         print(f"[eval {step}] S_final {m['S_final']:.2f} | RMSE {m['rmse_mean']:.2f} | "
               f"TRMSE {m['trmse_mean']:.2f} | bias {m['bias_mean']:+.2f} | S49-72 {m['S_49_72']:.2f} | "
-              f"persistence {baseline:.2f} | {result['n_forecasts']} forecasts", flush=True)
+              f"persistence {baseline:.2f} | {result['n_forecasts']} forecasts | "
+              f"{m['n_replaced']} scored values replaced", flush=True)
         metadata = {"version": CHECKPOINT_VERSION, "stage": "ace_rnn", "step": step,
                     "train_cfg": json_safe(asdict(cfg)), "model_cfg": json_safe(asdict(model_cfg)),
                     "normalization": data["normalization"], "source": data["source"],
-                    "feature_names": {c: data["ace"][c]["names"] for c in CADENCES},
+                    "feature_names": data["feature_names"],
                     "architecture_sha256": architecture_sha256(), "tail_reference": reference,
                     "best_score": best, "history": history, "reason": reason,
                     "wandb_run_id": None if run is None else run.id}
@@ -687,7 +615,8 @@ def train_model(cfg, model_cfg=None):
     try:
         while int(state.step) < cfg.num_steps:
             batch = next(stream)
-            state, metrics = step_fn(state, batch["inputs"], batch["target_kms"], batch["valid"])
+            state, metrics = step_fn(state, batch["inputs"], batch["target_kms"], batch["valid"],
+                                         batch["tail_weights"])
             metrics = jax.device_get(metrics)
             if not bool(metrics["finite"]):
                 raise FloatingPointError("Nonfinite training update rejected; state was not advanced")
@@ -696,8 +625,7 @@ def train_model(cfg, model_cfg=None):
                 print(f"step {step} | surrogate {metrics['loss']:.5f} | running S estimate {metrics['running_S_kms']:.2f} km/s | "
                       f"|g| {metrics['grad_norm']:.2f} | lr {float(schedule(step-1)):.2e}", flush=True)
                 if run is not None:
-                    loss_name = "surrogate_loss" if cfg.objective == "stable_timse" else "batch_competition_loss"
-                    run.log({**{f"train/{loss_name if k == 'loss' else k}": float(v) for k, v in metrics.items()},
+                    run.log({**{f"train/{'surrogate_loss' if k == 'loss' else k}": float(v) for k, v in metrics.items()},
                              "train/lr": float(schedule(step-1))}, step=step)
             out_of_time = time.monotonic() - start >= cfg.max_runtime_hours * 3600.
             if step % cfg.eval_every == 0 or step == cfg.num_steps or out_of_time:
@@ -712,25 +640,28 @@ def train_model(cfg, model_cfg=None):
     return state, history
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     defaults = TrainConfig()
-    for flag in ("cache-root", "train-start", "train-end", "val-start", "val-end", "checkpoint-dir", "run-name", "wandb-project", "resume"):
+    parser.add_argument("--train-files", nargs="+", default=defaults.train_files)
+    parser.add_argument("--validation-files", nargs="+", default=defaults.validation_files)
+    parser.add_argument("--validation-ace-cache", default=defaults.validation_ace_cache,
+                        help="Hourly ACE NPZ used for validation scoring only")
+    for flag in ("checkpoint-dir", "run-name", "wandb-project", "resume"):
         parser.add_argument("--" + flag, default=getattr(defaults, flag.replace("-", "_")))
-    for flag in ("batch-size", "num-steps", "warmup-steps", "calibration-batches", "seed", "workers", "prefetch", "eval-every", "log-every", "train-issue-hours", "min-valid-targets"):
+    for flag in ("batch-size", "num-steps", "warmup-steps", "calibration-batches", "seed", "workers", "prefetch", "eval-every", "log-every", "load-limit"):
         parser.add_argument("--" + flag, type=int, default=getattr(defaults, flag.replace("-", "_")))
     parser.add_argument("--steps", type=int, dest="num_steps", default=argparse.SUPPRESS)
     for flag in ("peak-lr", "end-lr-fraction", "weight-decay", "grad-clip", "loss-scale-kms", "moment-decay", "moment-floor", "max-runtime-hours"):
         parser.add_argument("--" + flag, type=float, default=getattr(defaults, flag.replace("-", "_")))
-    parser.add_argument("--objective", choices=("stable_timse", "competition"), default=defaults.objective)
     parser.add_argument("--no-wandb", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     model_defaults = ACERNNConfig()
-    for flag in ("dim", "heads", "encoder-layers", "sphere-nodes", "sphere-layers", "local-neighbors", "recent-token-minutes", "older-token-minutes"):
+    for flag in ("dim", "heads"):
         parser.add_argument("--" + flag, type=int, default=getattr(model_defaults, flag.replace("-", "_")))
     parser.add_argument("--dropout-rate", type=float, default=model_defaults.dropout_rate)
-    args = vars(parser.parse_args())
+    args = vars(parser.parse_args(argv))
     self_test, smoke, no_wandb = (args.pop(k) for k in ("self_test", "smoke", "no_wandb"))
     if self_test:
         run_self_tests()
@@ -742,10 +673,10 @@ def main():
     if smoke:
         cfg.num_steps, cfg.warmup_steps, cfg.batch_size = 2, 0, 2
         cfg.eval_every, cfg.log_every, cfg.calibration_batches, cfg.eval_max_batches = 2, 1, 1, 2
-        cfg.history_windows = tuple((hi - .125, hi) for hi in (0., -27., -54., -81.))
+        cfg.load_limit = cfg.load_limit or 32
         if cfg.run_name == defaults.run_name:
             cfg.run_name += "_smoke"
-        model_kwargs.update(dim=8, heads=2, encoder_layers=1, sphere_nodes=8, sphere_layers=1, local_neighbors=3)
+        model_kwargs.update(dim=8, heads=2)
     try:
         train_model(cfg, ACERNNConfig(**model_kwargs))
     except ValueError as exc:
@@ -760,7 +691,15 @@ def run_self_tests():
     valid = rng.random(observed.shape) > .2
     prediction = observed + rng.normal(0., 60., observed.shape)
     reference = fit_tail_reference(observed, valid)
-    mse, timse = batch_components(jnp.asarray(prediction), jnp.asarray(observed), valid, reference, 100.)
+    weights = precompute_tail_weights(observed, valid, reference)
+    direct_weights = ((observed.astype(np.float32)[..., None] >= reference["thresholds"])
+                      * reference["increments"]).sum(-1)
+    np.testing.assert_allclose(weights, np.where(valid, direct_weights, 0.), rtol=2e-6)
+
+    def components(pred, obs, mask, w=weights):
+        return batch_components(pred, obs, mask, w, reference["valid_probability"], 100.)
+
+    mse, timse = components(jnp.asarray(prediction), observed, valid)
     official = score_summary(prediction, observed, valid, np.full_like(observed, 400.))
     np.testing.assert_allclose(np.sqrt(mse) * 100., official["rmse_curve"], rtol=2e-6)
     np.testing.assert_allclose(np.sqrt(timse) * 100., official["trmse_curve"], rtol=2e-6)
@@ -773,38 +712,46 @@ def run_self_tests():
     # At exact population moments the compositional gradient equals the exact
     # training-reference geometric score gradient, not a fixed 50/50 surrogate.
     x = jnp.asarray(prediction)
-    a, b = batch_components(x, observed, valid, reference, 100.)
+    a, b = components(x, observed, valid)
     def exact(p):
-        aa, bb = batch_components(p, observed, valid, reference, 100.)
+        aa, bb = components(p, observed, valid)
         return jnp.mean((aa * bb) ** .25)
     def surrogate(p):
-        aa, bb = batch_components(p, observed, valid, reference, 100.)
+        aa, bb = components(p, observed, valid)
         return compositional_loss(aa, bb, a, b, 1e-6)
     np.testing.assert_allclose(jax.grad(exact)(x), jax.grad(surrogate)(x), rtol=3e-5, atol=1e-9)
     # Partitioned batches recover full moments with fixed population denominators.
     aa, bb = [], []
     for indices in np.array_split(np.arange(len(observed)), 9):
-        av, bv = batch_components(x[indices], observed[indices], valid[indices], reference, 100.)
+        av, bv = components(x[indices], observed[indices], valid[indices], weights[indices])
         aa.append(np.asarray(av) * len(indices)); bb.append(np.asarray(bv) * len(indices))
     np.testing.assert_allclose(np.sum(aa, 0)/len(x), a, rtol=2e-6)
     np.testing.assert_allclose(np.sum(bb, 0)/len(x), b, rtol=2e-6)
     # Masked NaN labels neither affect the objective nor its gradients.
     masked = np.where(valid, observed, np.nan)
-    ma, mb = batch_components(x, masked, valid, reference, 100.)
+    ma, mb = components(x, masked, valid)
     np.testing.assert_array_equal(ma, a); np.testing.assert_array_equal(mb, b)
-    grad = jax.grad(lambda p: sum(jnp.sum(v) for v in batch_components(p, masked, valid, reference, 100.)))(x)
+    grad = jax.grad(lambda p: sum(jnp.sum(v) for v in components(p, masked, valid)))(x)
     assert np.isfinite(grad).all() and np.all(np.asarray(grad)[~valid] == 0.)
     constant = np.full((8, 3), 400.)
     ref = fit_tail_reference(constant, np.ones_like(constant, bool))
-    ca, cb = batch_components(jnp.asarray(constant + 10.), constant, np.ones_like(constant, bool), ref, 100.)
+    constant_valid = np.ones_like(constant, bool)
+    ca, cb = batch_components(jnp.asarray(constant + 10.), constant, constant_valid,
+                              precompute_tail_weights(constant, constant_valid, ref),
+                              ref["valid_probability"], 100.)
     np.testing.assert_allclose(ca, cb)
-    missing = prediction.copy(); missing[0, 0] = np.nan
+    constant_score = score_summary(constant + 10., constant, constant_valid, constant)
+    np.testing.assert_array_equal(constant_score["trmse_curve"], 0.)
+    np.testing.assert_array_equal(constant_score["rmse_curve"], 10.)
+    missing = prediction.copy()
+    rows, cols = np.where(valid)
+    missing[rows[:3], cols[:3]] = [np.nan, -1., 10001.]
     fallback = score_summary(missing, observed, valid, prediction)
+    assert fallback["n_replaced"] == 3
     np.testing.assert_allclose(fallback["S_final"], official["S_final"])
-    np.testing.assert_allclose(float(competition_loss(x, observed, valid)), official["S_final"], rtol=2e-6)
     # Empty-label batches have zero contribution and finite zero gradients.
     empty = np.zeros_like(valid)
-    assert float(compositional_loss(*batch_components(x, masked, empty, reference, 100.), a, b, 1e-6)) == 0.
+    assert float(compositional_loss(*components(x, masked, empty), a, b, 1e-6)) == 0.
     print("Self-tests passed: exact TIMSE, velocity integration, gradient equivalence, population normalization, missing labels/predictions and constant targets", flush=True)
 
 

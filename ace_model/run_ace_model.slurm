@@ -3,15 +3,15 @@
 #SBATCH --output=/scratch/habjan.e/solar_data/logs/%x_%j.log
 #SBATCH --ntasks=1
 #SBATCH --time=08:00:00
-#SBATCH --mem=32G
+#SBATCH --mem=160G
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:a100:1
 #SBATCH --cpus-per-task=8
 
-# ACE-only spherical LSTM, using the self-contained train_ace_rnn.py loop.
+# ACE-only temporal attention and LSTM, using the self-contained train_ace_rnn.py loop.
 # Default runtime budget is 7.5 h, leaving 30 min for evaluation/checkpointing.
-# W&B project: solar_wind_teacher; run: ace_rnn_timse (distinct from teacher_v2).
-# Example: sbatch run_ace_model.slurm --run-name ace_rnn_timse_v1
+# W&B project: solar_wind_teacher; default run: ace_rnn_native_timse.
+# Example: sbatch run_ace_model.slurm --run-name ace_rnn_native_timse_v1
 # GPU smoke check: sbatch run_ace_model.slurm --smoke --no-wandb
 # All arguments are forwarded; --resume accepts a single .msgpack checkpoint.
 # The log directory must already exist before Slurm opens the output file.
