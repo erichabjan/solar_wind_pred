@@ -1,47 +1,31 @@
-#!/usr/bin/env python3
-# Example submission. Replace with anything — this exists to show the shape
-# of the contract, not to constrain your language.
-#
-# Usage:  python3 model.py 20261111T060000Z   ->  JSON on stdout
-
+"""Run one BenchLab ACE forecast and write the forecast JSON to stdout."""
+from datetime import UTC, datetime, timedelta
 import json
+from pathlib import Path
 import sys
-from datetime import datetime, timedelta, timezone
 
-FORECAST_HOURS = 72
+import numpy as np
 
-
-def predict(t0):
-    # Return 72 hourly solar wind speeds (km/s) for t0+1h .. t0+72h.
-    # Flat persistence: a floor, not a model.
-    return [420.0] * FORECAST_HOURS
+from ace_inputs import model_inputs
+from ace_network import forecast, load_checkpoint
 
 
-def main():
-    if len(sys.argv) != 2:
-        print("usage: model.py <YYYYMMDDTHHMMSSZ>", file=sys.stderr)
-        return 2
-
-    t0 = datetime.strptime(sys.argv[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-    speeds = predict(t0)
-
-    if len(speeds) != FORECAST_HOURS:
-        print(
-            "FATAL: produced %d values, need %d" % (len(speeds), FORECAST_HOURS),
-            file=sys.stderr,
-        )
-        return 3
-
-    json.dump(
-        {
-            "t0": t0.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "valid_from": (t0 + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "forecast_speed_kms": [float(v) for v in speeds],
-        },
-        sys.stdout,
-    )
-    return 0
+def main(timestamp):
+    cycle = datetime.strptime(timestamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    if cycle.minute or cycle.second:
+        raise ValueError("BenchLab inference must start on a UTC hour")
+    path = Path(__file__).with_name("ace_rnn_timse_v4_submission.msgpack")
+    metadata, params = load_checkpoint(path)
+    inputs = model_inputs(int(cycle.timestamp()), metadata)
+    speeds = forecast(params, metadata["model_cfg"], *inputs)
+    if speeds.shape != (72,) or not np.isfinite(speeds).all():
+        raise ValueError("ACE model did not produce 72 finite speeds")
+    print(json.dumps({
+        "t0": cycle.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "valid_from": (cycle + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "forecast_speed_kms": speeds.clip(0, 10000).tolist(),
+    }, allow_nan=False))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main(sys.argv[1])

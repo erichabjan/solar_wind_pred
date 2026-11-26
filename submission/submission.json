@@ -1,7 +1,7 @@
 {
-  "team_name": "Team Corona",
-  "contact_email": "lead@example.edu",
+  "team_name": "NEU Habaneros",
+  "contact_email": "habjan.e@northeastern.edu",
   "cpu_units": 4096,
   "memory_mib": 16384,
-  "declared_domains": ["services.swpc.noaa.gov", "cdaweb.gsfc.nasa.gov"]
+  "declared_domains": ["services.swpc.noaa.gov", "sohoftp.nascom.nasa.gov"]
 }

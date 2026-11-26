@@ -22,7 +22,7 @@ from ace_model.ace_rnn import ACERNN, ACERNNConfig
 
 CHECKPOINT_DIR = trainer.DATASET_ROOT.parents[1] / "checkpoints"
 OUTPUT_DIR = CHECKPOINT_DIR.with_name("evaluation")
-DEFAULT_CHECKPOINT = CHECKPOINT_DIR / "ace_rnn_native_timse_best.msgpack"
+DEFAULT_CHECKPOINT = CHECKPOINT_DIR / "ace_rnn_timse_v4_submission.msgpack"
 
 
 def json_value(value):
